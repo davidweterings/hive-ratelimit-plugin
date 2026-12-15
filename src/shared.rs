@@ -1,3 +1,8 @@
+//! Counters shared through Redis or Valkey.
+//!
+//! Each check runs one Lua script that charges every bucket of an operation
+//! or none of them. All keys of a caller share a hash tag, so the script
+//! works the same on a single server, a cluster or a proxy.
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -26,26 +31,35 @@ use crate::{
 #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
 mod auth;
 
-const WINDOW: &str = include_str!("window.lua");
-const REFUND: &str = include_str!("refund.lua");
+const CHECK_SCRIPT: &str = include_str!("window.lua");
+const REFUND_SCRIPT: &str = include_str!("refund.lua");
 
-// Buckets known to be full, per shard. Bounded so a flood of distinct
-// buckets can't grow it.
-const DENIED_PER_SHARD: usize = 1024;
-const DENIED_SHARDS: usize = 64;
+// The cache of full buckets is split into shards by caller. Each shard has a
+// fixed size, so a flood of distinct buckets can't grow it.
+const FULL_BUCKET_SHARDS: usize = 64;
+const FULL_BUCKETS_PER_SHARD: usize = 1024;
 
-/// Until when each bucket stays full, and at which limit.
+/// For each full bucket, when it can take charges again, and the limit it
+/// was full at.
 type FullBuckets = HashMap<Key, (Instant, u64)>;
 
+/// The `redis` options in Router YAML.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedisConfig {
+    /// The environment variable that holds the Redis URL. The URL can hold
+    /// a password, so it is never written in YAML.
     url_env: String,
+    /// The start of every key. Use one prefix per graph and environment.
     prefix: String,
+    /// The time allowed for each Redis call, including connecting. Defaults
+    /// to 500.
     timeout_ms: Option<u64>,
     #[serde(default)]
     mode: Mode,
+    /// A PEM file of CA certificates to trust, for a private CA.
     ca_cert_path: Option<PathBuf>,
+    /// Token authentication through a cloud provider.
     #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
     auth: Option<auth::Config>,
     #[serde(default)]
@@ -65,15 +79,20 @@ pub enum OnError {
     Local,
 }
 
+/// How to reach Redis.
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
+    /// One server, or one endpoint without slot restrictions.
     #[default]
     Standalone,
+    /// A Redis Cluster. The URL is a seed for discovering the nodes.
     Cluster,
+    /// A proxy that routes requests itself but rejects keys that span slots.
     Proxy,
 }
 
+/// A connection, opened on first use.
 enum Endpoint {
     Direct {
         client: Box<Client>,
@@ -86,20 +105,23 @@ enum Endpoint {
     },
 }
 
+/// The Redis store.
 pub struct Redis {
     endpoint: Endpoint,
-    script: Script,
-    refund: Script,
+    check_script: Script,
+    refund_script: Script,
     prefix: String,
     timeout: Duration,
     max_caller_buckets: u64,
-    // Local until-instants for full buckets, with the limit they were full
-    // at. Saves a round trip per request from callers already over a limit.
-    denied: Box<[Mutex<FullBuckets>]>,
+    /// Buckets that Redis reported full. Rejects callers who are already
+    /// over a limit without a round trip to Redis.
+    full_buckets: Box<[Mutex<FullBuckets>]>,
     pub metrics: Arc<Metrics>,
 }
 
 impl Redis {
+    /// Creates the store, reading the URL from the environment. Doesn't
+    /// connect until the first check.
     pub fn new(
         config: RedisConfig,
         max_caller_buckets: usize,
@@ -113,6 +135,7 @@ impl Redis {
         Ok(redis)
     }
 
+    /// Like [`Redis::new`], with the URL given directly.
     fn from_url(config: RedisConfig, url: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(500));
         if config.prefix.trim().is_empty() || timeout.is_zero() {
@@ -124,7 +147,7 @@ impl Redis {
         #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
         let provider = config
             .auth
-            .map(|auth| auth.provider(url, timeout))
+            .map(|auth| auth.into_provider(url, timeout))
             .transpose()?;
         let certs = if let Some(path) = config.ca_cert_path {
             if !url.starts_with("rediss://") {
@@ -180,18 +203,20 @@ impl Redis {
         };
         Ok(Self {
             endpoint,
-            script: Script::new(WINDOW),
-            refund: Script::new(REFUND),
+            check_script: Script::new(CHECK_SCRIPT),
+            refund_script: Script::new(REFUND_SCRIPT),
             prefix: config.prefix,
             timeout,
             max_caller_buckets: 1_000,
-            denied: (0..DENIED_SHARDS).map(|_| Mutex::default()).collect(),
+            full_buckets: (0..FULL_BUCKET_SHARDS).map(|_| Mutex::default()).collect(),
             metrics: Arc::new(Metrics::disabled()),
         })
     }
 
+    /// Charges an operation if every bucket has room, or charges nothing.
+    /// Returns the Redis server time of the charge, for refunds.
     pub async fn check(&self, caller: Key, charges: &[Charge<'_>]) -> Result<u64, Denial> {
-        if let Some(i) = self.known_full(caller, charges) {
+        if let Some(i) = self.cached_denial(caller, charges) {
             self.metrics.cached_denials.add(1, &[]);
             return Err(Denial::Exceeded(i));
         }
@@ -203,10 +228,10 @@ impl Redis {
         let sent = Instant::now();
         let result = timeout(
             self.timeout,
-            self.run::<Vec<i64>>(WINDOW, &self.script, &keys, &args),
+            self.run::<Vec<i64>>(CHECK_SCRIPT, &self.check_script, &keys, &args),
         )
         .await;
-        self.record("check", &result, sent);
+        self.record_duration("check", &result, sent);
         let reply = match result {
             Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
@@ -223,8 +248,8 @@ impl Redis {
             -1 => Err(Denial::CallerBuckets),
             i if i > 0 && i as usize <= charges.len() => {
                 let c = &charges[i as usize - 1];
-                // Refunds can free quota early, so only remember buckets of
-                // rules that always charge.
+                // Refunds can free quota early, so only cache buckets of rules
+                // that always keep their charge.
                 if free > now && c.rule.charge == ChargeMode::Always {
                     let until = sent + Duration::from_millis((free - now) as u64);
                     self.remember_full(caller, c.key, c.rule.max, until);
@@ -235,8 +260,10 @@ impl Redis {
         }
     }
 
-    /// Give back charges made at server time `at`. Failures are only logged:
-    /// the charge then stays, which errs on the side of limiting.
+    /// Gives back units charged at server time `at`.
+    ///
+    /// A failed refund is logged and the charge stays. This errs on the side
+    /// of limiting.
     pub async fn refund(&self, caller: Key, refunds: &[Refund], at: u64) {
         let keys = self.keys(caller, refunds.iter().map(|r| r.key));
         let mut args = vec![at];
@@ -246,16 +273,17 @@ impl Redis {
         let sent = Instant::now();
         let result = timeout(
             self.timeout,
-            self.run::<i64>(REFUND, &self.refund, &keys, &args),
+            self.run::<i64>(REFUND_SCRIPT, &self.refund_script, &keys, &args),
         )
         .await;
-        self.record("refund", &result, sent);
+        self.record_duration("refund", &result, sent);
         if !matches!(result, Ok(Ok(_))) {
             hive_router::tracing::debug!("Redis rate limit refund failed");
         }
     }
 
-    fn record<T, E>(
+    /// Records how long a script call took, and whether it succeeded.
+    fn record_duration<T, E>(
         &self,
         script: &'static str,
         result: &Result<RedisResult<T>, E>,
@@ -275,37 +303,43 @@ impl Redis {
         );
     }
 
-    fn denied(&self, caller: Key) -> std::sync::MutexGuard<'_, FullBuckets> {
-        self.denied[caller[0] as usize % DENIED_SHARDS]
+    /// Locks the caller's shard of the full bucket cache.
+    fn lock_full_buckets(&self, caller: Key) -> std::sync::MutexGuard<'_, FullBuckets> {
+        self.full_buckets[caller[0] as usize % FULL_BUCKET_SHARDS]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn known_full(&self, caller: Key, charges: &[Charge<'_>]) -> Option<usize> {
+    /// The index of the first charge whose bucket is known to be full at the
+    /// same limit. A reload that changes the limit ignores the cached entry.
+    fn cached_denial(&self, caller: Key, charges: &[Charge<'_>]) -> Option<usize> {
         let now = Instant::now();
-        let denied = self.denied(caller);
+        let full = self.lock_full_buckets(caller);
         charges.iter().position(|c| {
-            denied
-                .get(&c.key)
+            full.get(&c.key)
                 .is_some_and(|&(until, max)| until > now && max == c.rule.max)
         })
     }
 
+    /// Caches a full bucket until `until`. When the shard is full, expired
+    /// entries are dropped first. If it is still full, the bucket isn't
+    /// cached.
     fn remember_full(&self, caller: Key, key: Key, max: u64, until: Instant) {
-        let mut denied = self.denied(caller);
-        if denied.len() >= DENIED_PER_SHARD {
+        let mut full = self.lock_full_buckets(caller);
+        if full.len() >= FULL_BUCKETS_PER_SHARD {
             let now = Instant::now();
-            denied.retain(|_, (until, _)| *until > now);
+            full.retain(|_, (until, _)| *until > now);
         }
-        if denied.len() < DENIED_PER_SHARD {
-            denied.insert(key, (until, max));
+        if full.len() < FULL_BUCKETS_PER_SHARD {
+            full.insert(key, (until, max));
         }
     }
 
-    // Every key of a caller shares one hash tag, so an operation's buckets
-    // stay in one slot for an atomic check without pinning all callers to
-    // one slot. Scope the caller digest to the prefix instead of exposing a
-    // stable identifier across tenants.
+    /// The start of every key for a caller: `<prefix>:{<hash>}`.
+    // All keys of a caller share one hash tag. An operation's buckets then
+    // stay in one cluster slot for an atomic check, while different callers
+    // spread across slots. The hash includes the prefix, so the tags of one
+    // caller under different prefixes can't be linked.
     fn key_prefix(&self, caller: Key) -> String {
         let digest = Sha256::new()
             .chain_update(&self.prefix)
@@ -314,7 +348,9 @@ impl Redis {
         format!("{}:{{{digest:x}}}", self.prefix)
     }
 
-    /// The caller's live bucket index, then two keys per bucket.
+    /// The keys for a script call: the caller's index of live buckets, then
+    /// two keys per bucket. `events` holds slot expiries and `counts` holds
+    /// the units per slot.
     fn keys(&self, caller: Key, buckets: impl ExactSizeIterator<Item = Key>) -> Vec<String> {
         let prefix = self.key_prefix(caller);
         let mut keys = Vec::with_capacity(buckets.len() * 2 + 1);
@@ -327,6 +363,7 @@ impl Redis {
         keys
     }
 
+    /// Runs a script on the endpoint, connecting first if needed.
     async fn run<T: FromRedisValue>(
         &self,
         source: &str,
@@ -357,8 +394,10 @@ impl Redis {
     }
 }
 
-// SCRIPT LOAD has no key to route by and can fan out to the whole cluster.
-// EVAL after NOSCRIPT executes and caches on the owning node only.
+/// Runs a script by hash, sending the source only if the server doesn't have
+/// it cached.
+// SCRIPT LOAD has no key to route by and can go to the whole cluster. EVAL
+// after a NOSCRIPT error runs and caches the script on the owning node only.
 async fn invoke<T: FromRedisValue>(
     conn: &mut impl ConnectionLike,
     source: &str,
@@ -379,6 +418,7 @@ async fn invoke<T: FromRedisValue>(
     }
 }
 
+/// Formats a key as lowercase hex.
 fn hex(key: &Key) -> String {
     key.iter().fold(String::with_capacity(64), |mut s, b| {
         use std::fmt::Write;
@@ -453,7 +493,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        // Parallel tests can read the same clock value; keep their keys apart.
+        // Parallel tests can read the same clock value. Keep their keys apart.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prefix = format!("unit-{nanos}-{n}");
@@ -521,8 +561,8 @@ mod tests {
             store.check(caller, &[charge(&always)]).await,
             Err(Denial::Exceeded(0))
         );
-        assert!(store.known_full(caller, &[charge(&always)]).is_some());
-        // Remove the bucket behind the cache's back: the cache still denies.
+        assert!(store.cached_denial(caller, &[charge(&always)]).is_some());
+        // Delete the bucket in Redis. The local cache still denies it.
         let prefix = store.key_prefix(caller);
         let _: () = redis::cmd("DEL")
             .arg(format!("{prefix}:{}:events", hex(&[1; 32])))
@@ -536,7 +576,7 @@ mod tests {
         );
         // A reload that changes the limit ignores the cached entry.
         let raised = rule(2, window, ChargeMode::Always);
-        assert!(store.known_full(caller, &[charge(&raised)]).is_none());
+        assert!(store.cached_denial(caller, &[charge(&raised)]).is_none());
         // The slot expires within one window plus one slot.
         tokio::time::sleep(window + window / 64 + Duration::from_millis(20)).await;
         store.check(caller, &[charge(&always)]).await.unwrap();

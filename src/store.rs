@@ -1,3 +1,7 @@
+//! Sliding window counters, kept in memory or in Redis.
+//!
+//! Both stores follow the same rules, which the property tests at the end of
+//! this file check against a simple reference model.
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{
@@ -9,27 +13,37 @@ use std::{
 
 use crate::schema::Rule;
 
+/// A SHA-256 hash that identifies a caller or a bucket.
 pub type Key = [u8; 32];
 
-/// Charges are grouped into slots of 1/64 of their window, which bounds the
-/// state per bucket however busy it is. A charge stays counted until the end
-/// of its slot plus the window: expiry can be up to one slot late, never early.
-pub const SLOTS: u64 = 64;
+/// The number of slots per window.
+///
+/// Charges are grouped into slots of 1/64 of their window. This keeps the
+/// state of a bucket small, however busy it is. A charge counts until its
+/// slot ends plus one window. So a charge can expire up to one slot late,
+/// but never early.
+pub const SLOTS_PER_WINDOW: u64 = 64;
 
-/// The start and expiry of the slot holding a charge made at `at` ms.
+/// The start and expiry, in ms, of the slot that holds a charge made at `at`
+/// ms with a window of `window` ms. The Lua scripts use the same formula.
 pub fn slot(at: u64, window: u64) -> (u64, u64) {
-    let size = (window / SLOTS).max(1);
+    let size = (window / SLOTS_PER_WINDOW).max(1);
     let start = at / size * size;
     (start, start + size + window)
 }
 
+/// Units to charge to one bucket.
 pub struct Charge<'a> {
+    /// The bucket.
     pub key: Key,
+    /// The rule that sets the bucket's limit and window.
     pub rule: &'a Rule,
+    /// Units to add, at least 1.
     pub cost: u64,
 }
 
-/// A charge to give back, owned so it can outlive the request.
+/// Units to give back to one bucket. Owned, so that it can outlive the
+/// request.
 #[derive(Clone, Debug)]
 pub struct Refund {
     pub key: Key,
@@ -37,26 +51,37 @@ pub struct Refund {
     pub window: Duration,
 }
 
+/// Why a store rejected an operation. A rejected operation is not charged.
 #[derive(Debug, PartialEq)]
 pub enum Denial {
+    /// The charge at this index would take its bucket over the limit.
     Exceeded(usize),
-    /// The caller already holds the maximum number of live buckets.
+    /// The operation needs new buckets, but the caller already holds
+    /// `max_caller_buckets`.
     CallerBuckets,
+    /// The store can't decide, because memory is full or Redis failed.
     Unavailable,
 }
 
-/// Where and when an operation was charged, so a refund finds its slots.
+/// Where and when an operation was charged, so that a refund can find the
+/// right slots.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Receipt {
+    /// Charged in memory at this time, in ms since the store started.
     Memory(u64),
+    /// Charged in Redis at this server time, in ms since the Unix epoch.
     #[cfg(feature = "redis")]
     Redis(u64),
-    /// Admitted without charging, while storage was unavailable.
+    /// Admitted without a charge, because Redis failed and
+    /// `redis.on_error` is `allow`.
     Uncharged,
 }
 
+/// Where counters are kept.
 pub enum Store {
+    /// In this process only.
     Memory(Memory),
+    /// In Redis, with a fallback for when Redis fails.
     #[cfg(feature = "redis")]
     Redis {
         redis: Box<crate::shared::Redis>,
@@ -65,9 +90,11 @@ pub enum Store {
     },
 }
 
-/// Skips Redis for a pause after it fails, so requests take the fallback at
-/// once instead of each waiting for the timeout. The pause doubles from
-/// 250ms while Redis keeps failing, up to 10s, and resets on success.
+/// A circuit breaker for Redis.
+///
+/// After Redis fails, requests skip it for a pause and use the fallback at
+/// once, instead of each waiting for the timeout. The pause starts at 250ms
+/// and doubles while Redis keeps failing, up to 10s. A success resets it.
 #[cfg(feature = "redis")]
 pub struct Breaker {
     epoch: Instant,
@@ -92,33 +119,40 @@ impl Breaker {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    fn open(&self) -> bool {
+    /// Whether Redis should be skipped for now.
+    fn is_open(&self) -> bool {
         self.now() < self.retry_at.load(Ordering::Relaxed)
     }
 
-    /// Returns true when Redis was healthy until now.
+    /// Records a failure and starts or extends the pause. Returns `true` if
+    /// Redis was healthy until now.
     fn trip(&self) -> bool {
         let pause = (self.pause.load(Ordering::Relaxed) * 2).clamp(250, 10_000);
         self.retry_at.store(self.now() + pause, Ordering::Relaxed);
         self.pause.swap(pause, Ordering::Relaxed) == 0
     }
 
-    /// Returns true when Redis was failing until now.
+    /// Records a success. Returns `true` if Redis was failing until now.
     fn reset(&self) -> bool {
         self.pause.load(Ordering::Relaxed) != 0 && self.pause.swap(0, Ordering::Relaxed) != 0
     }
 }
 
-/// What to do while Redis is unreachable or times out.
+/// What to do with protected operations while Redis fails. Set by
+/// `redis.on_error`.
 #[cfg(feature = "redis")]
 pub enum Fallback {
+    /// Reject them with HTTP 503.
     Deny,
+    /// Admit them without a charge.
     Allow,
+    /// Charge them in this process's memory.
     Local(Memory),
 }
 
 impl Store {
-    /// Charge a nonempty operation.
+    /// Charges an operation if every bucket has room, or charges nothing.
+    /// `charges` must not be empty, and must have one entry per bucket.
     pub async fn check(&self, caller: Key, charges: &[Charge<'_>]) -> Result<Receipt, Denial> {
         match self {
             Self::Memory(memory) => memory.check(caller, charges).map(Receipt::Memory),
@@ -128,7 +162,7 @@ impl Store {
                 fallback,
                 breaker,
             } => {
-                if !breaker.open() {
+                if !breaker.is_open() {
                     let result = redis.check(caller, charges).await;
                     if !matches!(result, Err(Denial::Unavailable)) {
                         if breaker.reset() {
@@ -159,9 +193,9 @@ impl Store {
         }
     }
 
-    /// The buckets held in this process, named for metrics: `memory`, or
-    /// `local_fallback` for `redis.on_error: local`.
-    pub fn memory_kind(&self) -> Option<(&'static str, &Memory)> {
+    /// The memory store in this process, if any, and its name for metrics.
+    /// The name is `memory`, or `local_fallback` for `redis.on_error: local`.
+    pub fn local_memory(&self) -> Option<(&'static str, &Memory)> {
         match self {
             Self::Memory(memory) => Some(("memory", memory)),
             #[cfg(feature = "redis")]
@@ -174,7 +208,7 @@ impl Store {
         }
     }
 
-    /// Whether Redis is answering, or `None` without Redis.
+    /// Whether Redis is answering. `None` if the store doesn't use Redis.
     #[cfg(feature = "redis")]
     pub fn redis_up(&self) -> Option<bool> {
         match self {
@@ -183,8 +217,8 @@ impl Store {
         }
     }
 
-    /// Give back charges after execution. Memory refunds apply at once; Redis
-    /// refunds run in the background so the response isn't delayed.
+    /// Gives back units after execution. Memory refunds apply at once. Redis
+    /// refunds run in the background, so they don't delay the response.
     pub fn refund(
         self: &std::sync::Arc<Self>,
         caller: Key,
@@ -197,7 +231,7 @@ impl Store {
         match receipt {
             Receipt::Uncharged => {}
             Receipt::Memory(at) => {
-                if let Some((_, memory)) = self.memory_kind() {
+                if let Some((_, memory)) = self.local_memory() {
                     memory.refund(caller, &refunds, at);
                 }
             }
@@ -218,30 +252,38 @@ impl Store {
     }
 }
 
-/// In-process buckets, split into shards by caller. Every bucket of an
-/// operation belongs to its caller, so one shard lock makes a check atomic
-/// and keeps the per-caller bound exact without a global lock.
+/// Buckets in this process, split into shards by caller.
+///
+/// All buckets of an operation belong to the same caller, so they live in
+/// the same shard. Locking that one shard makes a check atomic and keeps the
+/// per-caller count exact, without a global lock.
 pub struct Memory {
     shards: Box<[Mutex<Shard>]>,
+    /// Buckets that can still be created, out of `capacity`.
     free: AtomicUsize,
-    limit: usize,
+    capacity: usize,
     max_caller_buckets: usize,
     epoch: Instant,
-    // When memory was last reported full, in ms after `epoch` plus one.
-    warned: AtomicU64,
+    /// When memory was last reported full, in ms after `epoch` plus one.
+    /// Zero means never.
+    last_full_warning: AtomicU64,
 }
 
 #[derive(Default)]
 struct Shard {
     buckets: HashMap<Key, Bucket>,
+    /// The number of live buckets each caller holds.
     callers: HashMap<Key, usize>,
-    // Each bucket by the expiry of its newest slot, when it empties.
-    expiry: BTreeSet<(u64, Key)>,
+    /// Every bucket, ordered by when its newest slot expires and the bucket
+    /// becomes empty.
+    expiries: BTreeSet<(u64, Key)>,
 }
 
 struct Bucket {
     caller: Key,
+    /// The sum of `cost` over all slots.
     total: u64,
+    /// Oldest first.
     slots: VecDeque<Slot>,
 }
 
@@ -252,11 +294,13 @@ struct Slot {
 }
 
 impl Bucket {
-    fn last(&self) -> u64 {
+    /// When the newest slot expires and the bucket becomes empty.
+    fn expiry(&self) -> u64 {
         self.slots.back().map_or(0, |s| s.expiry)
     }
 
-    fn expire(&mut self, now: u64) {
+    /// Removes slots that have expired by `now`.
+    fn drop_expired(&mut self, now: u64) {
         while let Some(slot) = self.slots.front()
             && slot.expiry <= now
         {
@@ -267,20 +311,21 @@ impl Bucket {
 }
 
 impl Shard {
+    /// Removes buckets that are empty by `now` and returns their capacity.
     fn reclaim(&mut self, now: u64, free: &AtomicUsize) {
-        while let Some(&(expiry, key)) = self.expiry.first()
+        while let Some(&(expiry, key)) = self.expiries.first()
             && expiry <= now
         {
-            self.expiry.pop_first();
-            self.forget(&key, free);
+            self.expiries.pop_first();
+            self.remove_bucket(&key, free);
         }
     }
 
-    fn forget(&mut self, key: &Key, free: &AtomicUsize) {
+    fn remove_bucket(&mut self, key: &Key, free: &AtomicUsize) {
         let Some(bucket) = self.buckets.remove(key) else {
             return;
         };
-        self.expiry.remove(&(bucket.last(), *key));
+        self.expiries.remove(&(bucket.expiry(), *key));
         if let Some(count) = self.callers.get_mut(&bucket.caller) {
             *count -= 1;
             if *count == 0 {
@@ -292,6 +337,7 @@ impl Shard {
 }
 
 impl Memory {
+    /// Creates a store with about four shards per CPU core, up to 256.
     pub fn new(max_buckets: usize, max_caller_buckets: usize) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self::with_shards(
@@ -301,15 +347,20 @@ impl Memory {
         )
     }
 
+    /// Creates a store with a set number of shards.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shards` is not a power of two.
     pub fn with_shards(shards: usize, max_buckets: usize, max_caller_buckets: usize) -> Self {
         assert!(shards.is_power_of_two());
         Self {
             shards: (0..shards).map(|_| Mutex::default()).collect(),
             free: AtomicUsize::new(max_buckets),
-            limit: max_buckets,
+            capacity: max_buckets,
             max_caller_buckets,
             epoch: Instant::now(),
-            warned: AtomicU64::new(0),
+            last_full_warning: AtomicU64::new(0),
         }
     }
 
@@ -317,8 +368,9 @@ impl Memory {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    // A shard never panics while locked, so a poisoned lock still guards
-    // consistent state.
+    /// Locks the caller's shard.
+    // No code panics while holding a shard lock, so a poisoned lock still
+    // guards consistent state.
     fn lock(&self, caller: Key) -> MutexGuard<'_, Shard> {
         let hash = u64::from_le_bytes(caller[..8].try_into().unwrap()) as usize;
         self.shards[hash & (self.shards.len() - 1)]
@@ -326,11 +378,14 @@ impl Memory {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Charges an operation if every bucket has room, or charges nothing.
+    /// Returns the time of the charge, for refunds.
     pub fn check(&self, caller: Key, charges: &[Charge<'_>]) -> Result<u64, Denial> {
         self.check_at(caller, charges, self.now())
     }
 
-    // Charges must already be aggregated by key.
+    /// Like [`Memory::check`], at a given time in ms since the store started.
+    /// `charges` must have one entry per bucket.
     pub fn check_at(&self, caller: Key, charges: &[Charge<'_>], now: u64) -> Result<u64, Denial> {
         let mut guard = self.lock(caller);
         let shard = &mut *guard;
@@ -339,7 +394,7 @@ impl Memory {
         for (i, c) in charges.iter().enumerate() {
             // A bucket that still exists has an unexpired, nonzero slot.
             let total = shard.buckets.get_mut(&c.key).map_or(0, |b| {
-                b.expire(now);
+                b.drop_expired(now);
                 b.total
             });
             fresh += usize::from(total == 0);
@@ -365,7 +420,7 @@ impl Memory {
                     slots: VecDeque::new(),
                 }
             });
-            let last = bucket.last();
+            let last = bucket.expiry();
             match bucket.slots.back_mut() {
                 Some(slot) if slot.start == start => slot.cost += c.cost,
                 _ => bucket.slots.push_back(Slot {
@@ -376,13 +431,15 @@ impl Memory {
             }
             bucket.total += c.cost;
             if last != expiry {
-                shard.expiry.remove(&(last, c.key));
-                shard.expiry.insert((expiry, c.key));
+                shard.expiries.remove(&(last, c.key));
+                shard.expiries.insert((expiry, c.key));
             }
         }
         Ok(now)
     }
 
+    /// Takes capacity for `buckets` new buckets. Returns `false` if there
+    /// isn't enough, even after reclaiming expired buckets.
     fn reserve(&self, buckets: usize, now: u64) -> bool {
         let take = || {
             let mut free = self.free.load(Ordering::Acquire);
@@ -402,12 +459,14 @@ impl Memory {
         if take() {
             return true;
         }
-        // Other shards reclaim expired buckets lazily. Before failing, reclaim
-        // those not busy; the caller's own shard is already clean.
+        // Other shards only reclaim expired buckets when they are used. Before
+        // failing, reclaim the shards that aren't busy. The caller's own shard
+        // was reclaimed already.
         self.reclaim_idle(now);
         take()
     }
 
+    /// Reclaims expired buckets in every shard that isn't locked.
     fn reclaim_idle(&self, now: u64) {
         for shard in &self.shards {
             let mut shard = match shard.try_lock() {
@@ -419,37 +478,42 @@ impl Memory {
         }
     }
 
-    // Logged at most every 10 seconds, so a full store doesn't flood the log.
+    /// Logs that memory is full, at most every 10 seconds so that a full
+    /// store doesn't flood the log.
     fn warn_full(&self, now: u64) {
-        let last = self.warned.load(Ordering::Relaxed);
+        let last = self.last_full_warning.load(Ordering::Relaxed);
         if (last == 0 || now + 1 >= last + 10_000)
             && self
-                .warned
+                .last_full_warning
                 .compare_exchange(last, now + 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
             hive_router::tracing::warn!(
-                max_buckets = self.limit,
+                max_buckets = self.capacity,
                 "Rate limit memory is full: operations that need a new bucket get 503 until buckets expire"
             );
         }
     }
 
-    /// Live buckets, after reclaiming expired ones in shards not in use.
+    /// The number of live buckets, after reclaiming expired ones in shards
+    /// that aren't locked.
     pub fn usage(&self) -> usize {
         self.usage_at(self.now())
     }
 
     fn usage_at(&self, now: u64) -> usize {
         self.reclaim_idle(now);
-        self.limit.saturating_sub(self.free.load(Ordering::Relaxed))
+        self.capacity
+            .saturating_sub(self.free.load(Ordering::Relaxed))
     }
 
-    pub fn limit(&self) -> usize {
-        self.limit
+    /// The most buckets the store can hold, from `max_buckets`.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    /// Give back charges made at `at`, if their slots haven't expired.
+    /// Gives back units charged at `at`. A refund never takes more than its
+    /// slot holds, and does nothing once the slot has expired.
     pub fn refund(&self, caller: Key, refunds: &[Refund], at: u64) {
         let mut guard = self.lock(caller);
         let shard = &mut *guard;
@@ -465,13 +529,13 @@ impl Memory {
             bucket.slots[pos].cost -= take;
             bucket.total -= take;
             if bucket.total == 0 {
-                shard.forget(&refund.key, &self.free);
+                shard.remove_bucket(&refund.key, &self.free);
             } else if bucket.slots[pos].cost == 0 {
-                let last = bucket.last();
+                let last = bucket.expiry();
                 bucket.slots.remove(pos);
-                if bucket.last() != last {
-                    shard.expiry.remove(&(last, refund.key));
-                    shard.expiry.insert((bucket.last(), refund.key));
+                if bucket.expiry() != last {
+                    shard.expiries.remove(&(last, refund.key));
+                    shard.expiries.insert((bucket.expiry(), refund.key));
                 }
             }
         }
@@ -556,7 +620,7 @@ mod tests {
         let shard = store.shards[0].lock().unwrap();
         let bucket = &shard.buckets[&[1; 32]];
         assert!(
-            bucket.slots.len() as u64 <= SLOTS + 1,
+            bucket.slots.len() as u64 <= SLOTS_PER_WINDOW + 1,
             "{}",
             bucket.slots.len()
         );
@@ -574,7 +638,7 @@ mod tests {
             .check_at(CALLER, &[charge(&rule, 1, 1), charge(&rule, 2, 1)], 0)
             .unwrap();
         store.check_at(OTHER, &[charge(&rule, 3, 1)], 0).unwrap();
-        assert_eq!((store.usage_at(0), store.limit()), (3, 10));
+        assert_eq!((store.usage_at(0), store.capacity()), (3, 10));
         assert_eq!(store.usage_at(1_000_000), 0);
         assert_eq!(store.buckets(), 0);
     }
@@ -641,10 +705,10 @@ mod tests {
     fn breaker_pauses_redis_and_backs_off() {
         let breaker = Breaker::default();
         let pause = || breaker.pause.load(Ordering::Relaxed);
-        assert!(!breaker.open());
+        assert!(!breaker.is_open());
         // Only the first failure in a run is reported.
         assert!(breaker.trip());
-        assert!(breaker.open());
+        assert!(breaker.is_open());
         assert_eq!(pause(), 250);
         assert!(!breaker.trip());
         assert_eq!(pause(), 500);
@@ -653,7 +717,7 @@ mod tests {
         }
         assert_eq!(pause(), 10_000);
         breaker.retry_at.store(0, Ordering::Relaxed);
-        assert!(!breaker.open());
+        assert!(!breaker.is_open());
         assert!(breaker.reset());
         assert!(!breaker.reset());
         assert!(breaker.trip());
@@ -681,8 +745,9 @@ mod tests {
     }
 }
 
-/// A deliberately naive reference for the slot rules, checked against both
-/// stores with generated operation sequences.
+/// A deliberately simple reference model of the window rules. Property tests
+/// run generated sequences of operations through both stores and the model,
+/// and expect the same decisions.
 #[cfg(test)]
 pub(crate) mod model {
     use super::*;
@@ -704,7 +769,8 @@ pub(crate) mod model {
         max_caller_buckets: usize,
     }
 
-    /// Charge `(bucket id, cost)` pairs for a caller, then maybe refund them.
+    /// Charges `(bucket id, cost)` pairs for a caller, then maybe refunds
+    /// them.
     #[derive(Debug, Clone)]
     pub struct Op {
         pub caller: u8,
@@ -805,7 +871,7 @@ pub(crate) mod model {
             Ok(())
         }
 
-        /// Refund up to `cost` per bucket from the slot of `at`.
+        /// Refunds up to `cost` per bucket from the slot of `at`.
         pub fn refund(&mut self, op: &Op, at: u64, costs: &[u64]) {
             let (start, _) = slot(at, self.window);
             for (&(id, _), &cost) in op.charges.iter().zip(costs) {

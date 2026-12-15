@@ -1,3 +1,7 @@
+//! IAM authentication for Amazon ElastiCache and MemoryDB.
+//!
+//! The token is a presigned SigV4 request, made locally from the AWS
+//! credentials. No AWS service is called to create it.
 use std::time::{Duration, SystemTime};
 
 use aws_config::{Region, default_provider::credentials::DefaultCredentialsChain};
@@ -11,8 +15,9 @@ use redis::BasicAuth;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use super::{Source, Token};
+use super::{Token, TokenSource};
 
+/// The AWS service that hosts the cache.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Service {
@@ -21,21 +26,28 @@ enum Service {
     Memorydb,
 }
 
+/// The `redis.auth` options for `provider: aws_iam`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     service: Service,
     region: String,
+    /// The replication group ID, serverless cache name or MemoryDB cluster
+    /// name, in lowercase.
     resource: String,
+    /// The IAM-enabled Redis user.
     username: String,
 }
 
+/// Signs tokens with credentials from the AWS SDK's default chain.
 pub(super) struct Aws {
     config: Config,
     chain: OnceCell<DefaultCredentialsChain>,
 }
 
 impl Config {
+    /// Validates the options. AWS credentials are loaded later, on first
+    /// use.
     pub(super) fn build(self) -> Result<Aws, &'static str> {
         let valid = |s: &str| {
             !s.is_empty()
@@ -56,6 +68,9 @@ impl Config {
         })
     }
 
+    /// Signs a token that is valid for 15 minutes. A new one is due after
+    /// 80% of that time, or of the time the AWS credentials have left if that
+    /// is shorter.
     fn sign(&self, creds: Credentials, now: SystemTime) -> Result<Token, &'static str> {
         const SIGN_ERROR: &str = "Failed to sign AWS IAM Redis token";
         const LIFETIME: Duration = Duration::from_secs(900);
@@ -67,8 +82,8 @@ impl Config {
             return Err("AWS credentials expired");
         }
 
-        // The signed URI (minus the scheme) is the Redis password. Never send
-        // this request over HTTP. The signing host is the logical resource ID.
+        // The signed URI, without its scheme, is the Redis password. This
+        // request is never sent. The host is the resource ID, not a DNS name.
         let mut uri =
             url::Url::parse(&format!("http://{}/", self.resource)).map_err(|_| SIGN_ERROR)?;
         uri.query_pairs_mut()
@@ -118,7 +133,7 @@ impl Config {
 }
 
 #[hive_router::async_trait]
-impl Source for Aws {
+impl TokenSource for Aws {
     async fn token(&self) -> Result<Token, &'static str> {
         let chain = self
             .chain

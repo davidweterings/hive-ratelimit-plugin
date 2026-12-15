@@ -1,18 +1,23 @@
-//! The network address that identifies a caller without a verified identity.
+//! Finds the client IP address, which identifies callers that have no
+//! trusted header or verified JWT.
 use std::net::{IpAddr, SocketAddr};
 
 use ipnet::{IpNet, Ipv6Net};
 
-/// Parse a trusted proxy as a CIDR network or a single address.
-pub fn network(text: &str) -> Result<IpNet, String> {
+/// Parses a CIDR network, such as `10.0.0.0/8`, or a single address.
+pub fn parse_network(text: &str) -> Result<IpNet, String> {
     text.parse::<IpNet>()
         .or_else(|_| text.parse::<IpAddr>().map(IpNet::from))
-        .map_err(|_| format!("Invalid trusted proxy network '{text}'"))
+        .map_err(|_| format!("Invalid network or IP address '{text}'"))
 }
 
-/// Follow `X-Forwarded-For` from the right while the current hop is a trusted
-/// proxy. Clients can prepend any value, so only entries appended by trusted
-/// proxies count. An unreadable entry stops the walk at the last good hop.
+/// Returns the client IP address for a request from `peer`.
+///
+/// While the current address is a trusted proxy, this steps one entry left in
+/// `X-Forwarded-For`, starting from the right. Clients can add any entries
+/// on the left, so only entries added by trusted proxies are used. An entry
+/// that can't be parsed stops the walk at the last trusted hop. Pass one
+/// item per header line, with `None` for a line that isn't valid text.
 pub fn resolve<'a>(
     peer: IpAddr,
     forwarded: impl DoubleEndedIterator<Item = Option<&'a str>>,
@@ -21,7 +26,10 @@ pub fn resolve<'a>(
     let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(ip));
     let mut client = peer.to_canonical();
     let mut hops = forwarded.rev().flat_map(|line| {
-        line.map_or_else(|| vec![None], |line| line.rsplit(',').map(parse).collect())
+        line.map_or_else(
+            || vec![None],
+            |line| line.rsplit(',').map(parse_hop).collect(),
+        )
     });
     while is_trusted(&client) {
         match hops.next() {
@@ -32,7 +40,8 @@ pub fn resolve<'a>(
     client
 }
 
-fn parse(hop: &str) -> Option<IpAddr> {
+/// Parses one `X-Forwarded-For` entry, with or without a port.
+fn parse_hop(hop: &str) -> Option<IpAddr> {
     let hop = hop.trim();
     hop.parse::<IpAddr>()
         .or_else(|_| hop.parse::<SocketAddr>().map(|addr| addr.ip()))
@@ -40,12 +49,13 @@ fn parse(hop: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
-/// A single host usually controls a whole IPv6 prefix, so share one bucket
-/// across it. IPv4 addresses are used as they are.
-pub fn bucket(ip: IpAddr, ipv6_prefix: u8) -> String {
+/// The address that identifies a caller. An IPv6 address is cut to its
+/// network prefix, because one host usually controls a whole prefix. An IPv4
+/// address is used as it is.
+pub fn address_key(ip: IpAddr, ipv6_prefix: u8) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
-        // ipv6_prefix is validated at startup.
+        // `ipv6_prefix` is checked to be 1 to 128 at startup.
         IpAddr::V6(v6) => Ipv6Net::new(v6, ipv6_prefix).unwrap().trunc().to_string(),
     }
 }
@@ -61,8 +71,8 @@ mod tests {
     #[test]
     fn only_trusted_hops_are_skipped() {
         let trusted = [
-            network("10.0.0.0/8").unwrap(),
-            network("127.0.0.1").unwrap(),
+            parse_network("10.0.0.0/8").unwrap(),
+            parse_network("127.0.0.1").unwrap(),
         ];
         let lines = |l: &[&'static str]| l.iter().map(|s| Some(*s)).collect::<Vec<_>>();
         let walk = |peer, l: &[Option<&str>]| resolve(ip(peer), l.iter().copied(), &trusted);
@@ -87,17 +97,17 @@ mod tests {
         assert_eq!(walk("127.0.0.1", &[None]), ip("127.0.0.1"));
         // A chain made only of proxies resolves to the left-most proxy.
         assert_eq!(walk("127.0.0.1", &lines(&["10.0.0.1"])), ip("10.0.0.1"));
-        assert!(network("nonsense").is_err());
+        assert!(parse_network("nonsense").is_err());
     }
 
     #[test]
     fn ipv6_hosts_share_their_prefix() {
-        let a = bucket(ip("2001:db8:1:2:aaaa::1"), 64);
+        let a = address_key(ip("2001:db8:1:2:aaaa::1"), 64);
         assert_eq!(a, "2001:db8:1:2::/64");
-        assert_eq!(a, bucket(ip("2001:db8:1:2:ffff::9"), 64));
-        assert_ne!(a, bucket(ip("2001:db8:1:3::1"), 64));
-        assert_eq!(bucket(ip("192.0.2.1"), 64), "192.0.2.1");
-        assert_eq!(bucket(ip("2001:db8::1"), 128), "2001:db8::1/128");
+        assert_eq!(a, address_key(ip("2001:db8:1:2:ffff::9"), 64));
+        assert_ne!(a, address_key(ip("2001:db8:1:3::1"), 64));
+        assert_eq!(address_key(ip("192.0.2.1"), 64), "192.0.2.1");
+        assert_eq!(address_key(ip("2001:db8::1"), 128), "2001:db8::1/128");
     }
 
     mod properties {
@@ -133,7 +143,7 @@ mod tests {
                 lines in prop::collection::vec(prop::collection::vec(hop(), 0..4), 0..3),
                 invalid in any::<bool>(),
             ) {
-                let trusted = [network("10.0.0.0/8").unwrap(), network("127.0.0.1").unwrap()];
+                let trusted = [parse_network("10.0.0.0/8").unwrap(), parse_network("127.0.0.1").unwrap()];
                 let peer: IpAddr = peer.parse().unwrap();
                 let joined: Vec<String> = lines.iter().map(|hops| hops.join(",")).collect();
                 let mut headers: Vec<Option<&str>> = joined.iter().map(|l| Some(l.as_str())).collect();
@@ -141,7 +151,7 @@ mod tests {
                     headers.push(None);
                 }
                 let got = resolve(peer, headers.iter().copied(), &trusted);
-                let listed: Vec<IpAddr> = lines.iter().flatten().filter_map(|h| parse(h)).collect();
+                let listed: Vec<IpAddr> = lines.iter().flatten().filter_map(|h| parse_hop(h)).collect();
                 prop_assert!(got == peer.to_canonical() || listed.contains(&got));
                 if !trusted.iter().any(|net| net.contains(&peer.to_canonical())) {
                     prop_assert_eq!(got, peer.to_canonical());

@@ -1,5 +1,8 @@
-//! Redis requests a stream per connection, including newly discovered shards.
-//! Keep the SDK and refresh state per store so a cluster only renews once.
+//! Token authentication for Redis through a cloud provider.
+//!
+//! The Redis client asks for a stream of credentials for every connection,
+//! including each cluster node it discovers. All streams share one
+//! [`TokenCache`], so a cluster fetches each token once, not once per node.
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{Stream, stream};
@@ -20,6 +23,8 @@ mod azure;
 #[cfg(feature = "gcp-iam")]
 mod gcp;
 
+/// The `redis.auth` options. `provider` selects the variant, and only
+/// providers enabled at build time are accepted.
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub(super) enum Config {
@@ -32,7 +37,13 @@ pub(super) enum Config {
 }
 
 impl Config {
-    pub(super) fn provider(self, url: &str, timeout: Duration) -> Result<Provider, &'static str> {
+    /// Checks that `url` uses verified TLS and has no credentials of its
+    /// own, then builds the provider. `timeout` bounds each token request.
+    pub(super) fn into_provider(
+        self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<CredentialsProvider, &'static str> {
         let info = url
             .into_connection_info()
             .map_err(|_| "Invalid Redis URL")?;
@@ -49,7 +60,7 @@ impl Config {
         if settings.username().is_some() || settings.password().is_some() {
             return Err("Omit username and password from the Redis URL when using redis.auth");
         }
-        let source: Box<dyn Source> = match self {
+        let source: Box<dyn TokenSource> = match self {
             #[cfg(feature = "aws-iam")]
             Self::AwsIam(config) => Box::new(config.build()?),
             #[cfg(feature = "azure-entra")]
@@ -57,33 +68,43 @@ impl Config {
             #[cfg(feature = "gcp-iam")]
             Self::GcpIam(config) => Box::new(config.build()?),
         };
-        Ok(Provider::new(source, timeout))
+        Ok(CredentialsProvider::new(source, timeout))
     }
 }
 
+/// A Redis username and token.
 struct Token {
     auth: BasicAuth,
-    // None means authentication is only required when opening a connection.
+    /// When to fetch a new token. `None` means the token is only checked
+    /// when a connection opens, so live connections never need a new one.
     refresh_after: Option<Duration>,
 }
 
+/// Fetches tokens from one cloud provider.
 #[hive_router::async_trait]
-trait Source: Send + Sync {
-    // Only static messages cross this boundary. SDK errors can include credentials.
+trait TokenSource: Send + Sync {
+    /// Fetches a token.
+    // Errors are fixed messages, because SDK errors can include credentials.
     async fn token(&self) -> Result<Token, &'static str>;
 }
 
 type Credentials = Result<BasicAuth, &'static str>;
 
-struct Cache {
-    source: Box<dyn Source>,
+/// The latest token, or the latest error, shared by every connection.
+struct TokenCache {
+    source: Box<dyn TokenSource>,
     timeout: Duration,
+    /// The last result and when it stops being valid.
     cached: Option<(Credentials, Instant)>,
+    /// How long to wait after the next failure. Starts at one second and
+    /// doubles up to 30 seconds.
     retry: Duration,
 }
 
-impl Cache {
-    async fn next(&mut self) -> (Credentials, Option<Instant>) {
+impl TokenCache {
+    /// Returns the cached result while it is valid, or fetches a new one.
+    /// Also returns when to call again, or `None` if never.
+    async fn next_credentials(&mut self) -> (Credentials, Option<Instant>) {
         if let Some((result, at)) = &self.cached
             && *at > Instant::now()
         {
@@ -105,7 +126,7 @@ impl Cache {
                 (Ok(token.auth), token.refresh_after)
             }
             Err(message) => {
-                // Share the backoff across all subscriptions and reconnects.
+                // Every connection and reconnect shares this backoff.
                 let retry = self.retry;
                 self.retry = (retry * 2).min(Duration::from_secs(30));
                 (Err(message), Some(retry))
@@ -117,11 +138,13 @@ impl Cache {
     }
 }
 
-pub(super) struct Provider(Arc<Mutex<Cache>>);
+/// Gives the Redis client a stream of fresh credentials for each
+/// connection.
+pub(super) struct CredentialsProvider(Arc<Mutex<TokenCache>>);
 
-impl Provider {
-    fn new(source: Box<dyn Source>, timeout: Duration) -> Self {
-        Self(Arc::new(Mutex::new(Cache {
+impl CredentialsProvider {
+    fn new(source: Box<dyn TokenSource>, timeout: Duration) -> Self {
+        Self(Arc::new(Mutex::new(TokenCache {
             source,
             timeout,
             cached: None,
@@ -130,18 +153,19 @@ impl Provider {
     }
 }
 
-impl StreamingCredentialsProvider for Provider {
+impl StreamingCredentialsProvider for CredentialsProvider {
     fn subscribe(&self) -> Pin<Box<dyn Stream<Item = RedisResult<BasicAuth>> + Send + 'static>> {
         let state = (self.0.clone(), Some(Instant::now()));
         Box::pin(stream::unfold(state, |(cache, next)| async move {
             match next {
                 Some(at) if at > Instant::now() => sleep_until(at).await,
                 Some(_) => (),
-                // Memorystore keeps authenticated connections alive past expiry.
-                // redis-rs drops the subscription when the connection closes.
+                // Memorystore keeps authenticated connections open after the
+                // token expires. The Redis client drops this stream when the
+                // connection closes.
                 None => std::future::pending().await,
             }
-            let (result, next) = cache.lock().await.next().await;
+            let (result, next) = cache.lock().await.next_credentials().await;
             let auth = result.map_err(|message| (ErrorKind::AuthenticationFailed, message).into());
             Some((auth, (cache, next)))
         }))
@@ -163,7 +187,7 @@ mod tests {
     }
 
     #[hive_router::async_trait]
-    impl Source for Mock {
+    impl TokenSource for Mock {
         async fn token(&self) -> Result<Token, &'static str> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.refresh {
@@ -180,8 +204,8 @@ mod tests {
         }
     }
 
-    fn mock(refresh: bool) -> Provider {
-        Provider::new(
+    fn mock(refresh: bool) -> CredentialsProvider {
+        CredentialsProvider::new(
             Box::new(Mock {
                 calls: AtomicUsize::new(0),
                 refresh,
@@ -264,12 +288,15 @@ mod tests {
             "rediss://secret@example.org",
             "rediss://:secret@example.org",
         ] {
-            let error = parse().provider(url, Duration::from_secs(1)).err().unwrap();
+            let error = parse()
+                .into_provider(url, Duration::from_secs(1))
+                .err()
+                .unwrap();
             assert!(!error.contains("secret"));
         }
         assert!(
             parse()
-                .provider("rediss://example.org", Duration::from_secs(1))
+                .into_provider("rediss://example.org", Duration::from_secs(1))
                 .is_ok()
         );
     }

@@ -1,6 +1,7 @@
--- Give back charges made at server time ARGV[1], after a successful
--- execution. KEYS match the check script; each bucket then has a cost and
--- window in ms. A slot that already expired has nothing left to refund.
+-- Gives back units charged at server time ARGV[1], for selections that
+-- succeeded. KEYS are the same as for the check script. Then each bucket has
+-- two values: the units to give back and its window in ms. A slot that has
+-- already expired has nothing left to give back.
 local at = tonumber(ARGV[1])
 local live = KEYS[1]
 for i = 1, (#KEYS - 1) / 2 do

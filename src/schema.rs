@@ -1,3 +1,4 @@
+//! Compiles `@rateLimit` directives and YAML rules into a [`Policy`].
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -14,17 +15,29 @@ use hive_router::{
     query_planner::state::supergraph_state::OperationKind,
 };
 
+/// The rules of one supergraph, ready to check operations against.
+///
+/// Compiled once per schema load. A field selected through an interface
+/// carries the rules of every type that can implement it.
 pub struct Policy {
+    /// The query, mutation and subscription root type names.
     roots: [String; 3],
+    /// Rules and output types by parent type name, then field name.
     fields: HashMap<String, HashMap<String, FieldPolicy>>,
+    /// Input object definitions, used to normalize identity arguments.
     inputs: HashMap<String, Vec<InputField>>,
+    /// Names of all limited fields, for the deduplication pre-check.
     protected_names: HashSet<String>,
+    /// The `global` rule, which charges every operation once.
     pub global: Option<Arc<Rule>>,
+    /// The number of limited fields, from directives and YAML.
     pub rule_count: usize,
 }
 
-/// Rule settings from Router YAML. Directive arguments use the same names
-/// in camelCase. A rule in `rules` needs a `field`; the global rule has none.
+/// One rule as written in Router YAML, or as read from a directive.
+///
+/// YAML uses snake case names. The directive uses the same names in camel
+/// case. Every entry in `rules` needs a `field`. The `global` rule has none.
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConfig {
@@ -37,19 +50,20 @@ pub struct RuleConfig {
     pub charge: Option<ChargeMode>,
 }
 
-/// When an admitted selection keeps its charge.
+/// Which admitted selections keep their charge.
 #[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChargeMode {
     /// Every admitted selection counts.
     #[default]
     Always,
-    /// The charge is reserved before execution and given back unless the
-    /// selection fails, for example to limit failed login attempts.
+    /// Only selections that fail count. The charge is reserved before
+    /// execution and given back if the selection succeeds. Use this to limit
+    /// failed attempts, such as wrong passwords.
     Errors,
 }
 
-/// Limits configured in Router YAML, applied to every schema generation.
+/// The rules from Router YAML. They apply to every supergraph that loads.
 #[derive(Default)]
 pub struct Settings {
     pub rules: Vec<RuleConfig>,
@@ -57,7 +71,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Check what can be checked without a schema, so mistakes fail at startup.
+    /// Checks everything that doesn't need a schema, so that mistakes fail at
+    /// startup instead of at the first schema load.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(global) = &self.global {
             if global.field.is_some() {
@@ -82,56 +97,79 @@ impl Settings {
     }
 }
 
+/// What the policy knows about one field of an object or interface type.
 #[derive(Default)]
 pub struct FieldPolicy {
-    pub output: String,
+    /// The name of the field's type, without list or non-null wrappers.
+    pub output_type: String,
+    /// The field's own rule first, if any, then the rules it shares with
+    /// related interface and object types.
     pub rules: Vec<Arc<Rule>>,
 }
 
+/// A validated rate limit for one field, or the global limit.
 #[derive(Debug)]
 pub struct Rule {
     /// `Type.field`, or `*` for the global rule.
     pub coordinate: String,
+    /// Units allowed per window, from 1 to `i32::MAX`.
     pub max: u64,
+    /// The sliding window, a whole number of milliseconds.
     pub window: Duration,
+    /// The error message for a rejected operation.
     pub message: String,
+    /// The `identityArgs` paths. Their values split the field's quota into
+    /// separate buckets.
     pub identities: Vec<Path>,
+    /// The `arrayLengthField` path. Each item in the list costs one unit.
     pub weight: Option<Path>,
     pub charge: ChargeMode,
 }
 
 impl Rule {
-    pub fn global(&self) -> bool {
+    /// Whether this is the `global` rule, which has no field.
+    pub fn is_global(&self) -> bool {
         self.coordinate == "*"
     }
 }
 
-pub type Path = Vec<Part>;
+/// A path from a field argument into nested input objects, such as
+/// `input.userId`. Checked against the schema when the rule is compiled.
+pub type Path = Vec<PathSegment>;
 
-/// An input object field, kept to normalize whole objects used as identities.
+/// One step of a [`Path`].
+#[derive(Debug)]
+pub struct PathSegment {
+    /// The argument or input field name.
+    pub name: String,
+    /// The schema default, used when the request omits the value.
+    pub default: Option<hive_router::query_planner::ast::value::Value>,
+    /// The declared type.
+    pub ty: Type,
+}
+
+/// An input object field. Used to normalize whole input objects that serve
+/// as identity values.
 pub struct InputField {
     pub name: String,
     pub ty: Type,
     pub default: Option<serde_json::Value>,
 }
 
+/// An object or interface type definition, borrowed from the schema.
 struct TypeDef<'a> {
     name: &'a String,
     fields: &'a [Field],
     interfaces: &'a Vec<String>,
-    object: bool,
+    is_object: bool,
 }
 
-#[derive(Debug)]
-pub struct Part {
-    pub name: String,
-    pub default: Option<hive_router::query_planner::ast::value::Value>,
-    pub ty: Type,
-}
-
+/// Input object fields by input type name.
 type Inputs<'a> = HashMap<&'a str, &'a [InputValue]>;
 
 impl Policy {
+    /// Compiles the directives in a supergraph and the YAML rules into a
+    /// policy. Returns a readable error that names the field at fault.
     pub fn compile(doc: &Document, settings: &Settings) -> Result<Self, String> {
         let mut roots: [String; 3] = ["Query".into(), "Mutation".into(), "Subscription".into()];
         let mut inputs = Inputs::new();
@@ -164,13 +202,13 @@ impl Policy {
                     name: &t.name,
                     fields: &t.fields,
                     interfaces: &t.implements_interfaces,
-                    object: true,
+                    is_object: true,
                 }),
                 Definition::TypeDefinition(TypeDefinition::Interface(t)) => types.push(TypeDef {
                     name: &t.name,
                     fields: &t.fields,
                     interfaces: &t.implements_interfaces,
-                    object: false,
+                    is_object: false,
                 }),
                 _ => {}
             }
@@ -184,7 +222,7 @@ impl Policy {
             let mut by_name = HashMap::new();
             for field in t.fields {
                 let mut policy = FieldPolicy {
-                    output: named(&field.field_type).to_owned(),
+                    output_type: named_type(&field.field_type).to_owned(),
                     ..Default::default()
                 };
                 for d in field.directives.iter().filter(|d| d.name == "rateLimit") {
@@ -204,8 +242,8 @@ impl Policy {
             fields.insert(name.clone(), by_name);
         }
 
-        // Router YAML takes precedence over the directive, so operators can
-        // tune limits without recomposing subgraphs.
+        // A YAML rule replaces the directive on the same field, so operators
+        // can tune limits without recomposing subgraphs.
         for config in &settings.rules {
             let coord = config.field.as_deref().unwrap_or_default();
             let unknown = || format!("Rate limit rule for unknown field {coord}");
@@ -230,10 +268,10 @@ impl Policy {
             .map(|config| Rule::build("*", config, None, &inputs).map(Arc::new))
             .transpose()?;
 
-        // Before execution a selection on an interface can resolve to any type
-        // that implements it, directly or through another interface. Give each
-        // concrete field the rules of all its interfaces, then give each
-        // interface field the effective rules of every implementation.
+        // Before execution, a selection on an interface can resolve to any
+        // type that implements it, directly or through another interface.
+        // Give each field the rules of all its interfaces. Then give each
+        // interface field the rules of every object type that implements it.
         let implements: HashMap<&str, &[String]> = types
             .iter()
             .map(|t| (t.name.as_str(), t.interfaces.as_slice()))
@@ -268,7 +306,7 @@ impl Policy {
                 for rule in &rules {
                     links.push((t.name.as_str(), &field.name, rule.clone()));
                 }
-                if t.object {
+                if t.is_object {
                     for &i in &supers {
                         if fields.get(i).is_some_and(|m| m.contains_key(&field.name)) {
                             for rule in &rules {
@@ -293,7 +331,7 @@ impl Policy {
                     .map(|f| InputField {
                         name: f.name.clone(),
                         ty: f.value_type.clone(),
-                        default: f.default_value.as_ref().and_then(literal),
+                        default: f.default_value.as_ref().and_then(constant_to_json),
                     })
                     .collect();
                 (name.to_owned(), defs)
@@ -309,6 +347,7 @@ impl Policy {
         })
     }
 
+    /// The root type name for an operation kind.
     pub fn root(&self, kind: &OperationKind) -> &str {
         &self.roots[match kind {
             OperationKind::Query => 0,
@@ -317,27 +356,34 @@ impl Policy {
         }]
     }
 
+    /// The policy for a field, or `None` if the type has no such field.
     pub fn field(&self, parent: &str, name: &str) -> Option<&FieldPolicy> {
         self.fields.get(parent)?.get(name)
     }
 
+    /// The fields of an input object type.
     pub fn input(&self, name: &str) -> Option<&[InputField]> {
         self.inputs.get(name).map(Vec::as_slice)
     }
 
-    /// Whether any operation can be charged under this schema.
-    pub fn limited(&self) -> bool {
+    /// Whether any operation can be charged under this policy.
+    pub fn has_limits(&self) -> bool {
         self.rule_count > 0 || self.global.is_some()
     }
 
-    // Conservative pre-check only for inbound dedupe. Look at every
-    // definition once (including named fragments), without following spreads
-    // or recursing through an as-yet unvalidated document.
+    /// A quick check for inbound deduplication, run before the document is
+    /// validated. Returns `true` if a global rule is set, or if any field in
+    /// any operation or fragment has the name of a limited field. It can
+    /// return `true` for a document that needs no charge, but never `false`
+    /// for one that does.
     pub fn may_limit(&self, doc: &ast::Document) -> bool {
         use ast::{Definition, OperationDefinition as Op, Selection};
         if self.global.is_some() {
             return true;
         }
+        // Visit each definition once, including named fragments, so spreads
+        // need not be followed. Use a stack instead of recursion, since the
+        // document is not validated yet and may be deeply nested.
         let mut pending = Vec::new();
         for definition in &doc.definitions {
             pending.push(match definition {
@@ -371,6 +417,8 @@ impl Policy {
 }
 
 impl RuleConfig {
+    /// Reads the arguments of a `@rateLimit` directive, filling in defaults
+    /// from the directive definition.
     fn from_directive(
         directive: &Directive,
         defaults: &HashMap<&str, &Value>,
@@ -411,6 +459,9 @@ impl RuleConfig {
 }
 
 impl Rule {
+    /// Validates a rule and applies the defaults: a `max` of 5 and a window
+    /// of one minute. `field` is the schema field the rule limits, and is
+    /// `None` for the global rule.
     fn build(
         coord: &str,
         config: &RuleConfig,
@@ -469,7 +520,10 @@ impl Rule {
     }
 }
 
-fn bind(path: &str, field: &Field, inputs: &Inputs, list: bool) -> Result<Path, String> {
+/// Resolves a dotted argument path, such as `input.userId`, against a
+/// field's arguments. Every step but the last must be an input object. With
+/// `expect_list`, the last step must be a list.
+fn bind(path: &str, field: &Field, inputs: &Inputs, expect_list: bool) -> Result<Path, String> {
     let mut defs = field.arguments.as_slice();
     let mut parts = Vec::new();
     let mut segments = path.split('.').peekable();
@@ -484,12 +538,12 @@ fn bind(path: &str, field: &Field, inputs: &Inputs, list: bool) -> Result<Path, 
                 return Err(format!("cannot traverse list in '{path}'"));
             }
             defs = inputs
-                .get(named(&arg.value_type))
+                .get(named_type(&arg.value_type))
                 .ok_or_else(|| format!("expected input object in '{path}'"))?;
-        } else if list && !is_list {
+        } else if expect_list && !is_list {
             return Err(format!("arrayLengthField '{path}' must be a list"));
         }
-        parts.push(Part {
+        parts.push(PathSegment {
             name: name.into(),
             default: arg.default_value.as_ref().map(Into::into),
             ty: arg.value_type.clone(),
@@ -498,12 +552,14 @@ fn bind(path: &str, field: &Field, inputs: &Inputs, list: bool) -> Result<Path, 
     Ok(parts)
 }
 
-// Schema defaults are constants, so they convert without request variables.
-fn literal(value: &Value) -> Option<serde_json::Value> {
+/// Converts a schema default to JSON. Defaults are constants, so no request
+/// variables are needed.
+fn constant_to_json(value: &Value) -> Option<serde_json::Value> {
     let value: hive_router::query_planner::ast::value::Value = value.into();
     serde_json::to_value(hive_router::sonic_rs::Value::from(&value)).ok()
 }
 
+/// The type without its outer non-null marker.
 pub fn nullable(ty: &Type) -> &Type {
     match ty {
         Type::NonNullType(inner) => inner,
@@ -511,10 +567,11 @@ pub fn nullable(ty: &Type) -> &Type {
     }
 }
 
-fn named(ty: &Type) -> &str {
+/// The underlying type name, without list or non-null wrappers.
+fn named_type(ty: &Type) -> &str {
     match ty {
         Type::NamedType(name) => name,
-        Type::ListType(inner) | Type::NonNullType(inner) => named(inner),
+        Type::ListType(inner) | Type::NonNullType(inner) => named_type(inner),
     }
 }
 
@@ -594,7 +651,7 @@ mod tests {
                 .iter()
                 .any(|r| Arc::ptr_eq(r, rule))
         };
-        // B is a sibling of Root: querying x through it reaches T at runtime.
+        // B is a sibling of Root, but querying x through B can still reach T.
         for t in ["Root", "A", "B", "T"] {
             assert!(has(t, "x", &root), "{t}.x");
         }
@@ -662,7 +719,7 @@ mod tests {
         assert_eq!(p.field("Query", "b").unwrap().rules[0].max, 3);
         assert!(p.field("Query", "c").unwrap().rules.is_empty());
         assert_eq!(p.rule_count, 2);
-        assert!(p.global.as_ref().unwrap().global());
+        assert!(p.global.as_ref().unwrap().is_global());
         assert!(p.may_limit(&hive_router::query_planner::utils::parsing::parse_operation("{c}")));
 
         let unknown = Settings {

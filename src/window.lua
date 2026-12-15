@@ -1,12 +1,19 @@
--- KEYS[1] indexes the caller's live buckets by expiry. Each bucket then has an
--- expiry index and a hash of weights by slot. ARGV[1] caps the caller's live
--- buckets, then each bucket has a cost, limit and window in ms.
--- Charges are grouped into slots of 1/64 of their window, which bounds the
--- state per bucket. A charge counts until its slot's end plus the window.
--- Use the server clock, so replicas of the router agree on window edges.
--- Returns {status, now, free}: status 0 admits, i > 0 means bucket i is over
--- its limit, -1 that the caller holds too many buckets. When bucket i is
--- full, free is when its oldest slot expires and any quota can return.
+-- Charges every bucket of an operation, or none of them.
+--
+-- KEYS[1] is the caller's index of live buckets, scored by expiry. Then each
+-- bucket has two keys: a sorted set of its slots scored by expiry, and a hash
+-- of the units in each slot plus a running 'total'.
+-- ARGV[1] is the most live buckets the caller may hold. Then each bucket has
+-- three values: its cost, its limit and its window in ms.
+--
+-- Charges are grouped into slots of 1/64 of their window, which keeps each
+-- bucket small. A charge counts until its slot ends plus one window. The
+-- script uses the server clock, so all Router replicas agree on the time.
+--
+-- Returns {status, now, free}. Status 0 means the operation was charged.
+-- Status i > 0 means bucket i is over its limit, and -1 means the caller holds
+-- too many buckets. When bucket i was already full, free is the time its
+-- oldest slot expires, which is when quota starts to come back.
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local live, cap = KEYS[1], tonumber(ARGV[1])
@@ -15,8 +22,8 @@ local fresh = 0
 for i = 1, buckets do
     local events, counts = KEYS[2*i], KEYS[2*i+1]
     local cost, limit = tonumber(ARGV[3*i-1]), tonumber(ARGV[3*i])
-    -- Eviction can remove one key of a pair. Start that bucket afresh rather
-    -- than fail or overcount until the survivor expires.
+    -- Eviction can remove one key of a pair. Start that bucket over instead
+    -- of failing or overcounting until the other key expires.
     if redis.call('EXISTS', events) ~= redis.call('EXISTS', counts) then
         redis.call('DEL', events, counts)
     end
@@ -41,7 +48,7 @@ end
 redis.call('ZREMRANGEBYSCORE', live, '-inf', now)
 if redis.call('ZCARD', live) + fresh > cap then return {-1, now, 0} end
 
--- Commit only if every bucket has room.
+-- Every bucket has room, so charge them all.
 local longest = 0
 for i = 1, buckets do
     local events, counts = KEYS[2*i], KEYS[2*i+1]

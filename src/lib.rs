@@ -1,7 +1,23 @@
-//! Field-level sliding windows for Hive Router's configured supergraph.
+//! Field-level rate limiting for [Hive Router].
 //!
-//! Use the bundled `hive-router-ratelimit` binary or register [`RateLimitPlugin`]
-//! in a custom Router built against the same version of `hive-router`.
+//! This crate provides [`RateLimitPlugin`], a Hive Router plugin that limits
+//! how often each caller can request a GraphQL field. Limits come from
+//! `@rateLimit` directives in your subgraph schemas or from rules in Router
+//! YAML. The plugin checks every operation after Router validates it and
+//! before any subgraph is called. If one field in the operation is over its
+//! limit, the whole operation is rejected with HTTP 429 and spends no quota.
+//!
+//! Each limit counts requests in a sliding window, such as 30 per minute. A
+//! counter for one rule and one caller is called a *bucket*. Buckets live in
+//! the Router's memory by default. With the `redis` feature they can live in
+//! Redis or Valkey instead, so that all Router replicas share one quota.
+//!
+//! # Usage
+//!
+//! Hive Router compiles plugins into its binary, so the stock Router cannot
+//! load this plugin. Install the bundled `hive-router-ratelimit` binary, or
+//! register the plugin in your own Router build. Depend on the same
+//! `hive-router` version as this crate.
 //!
 //! ```
 //! use hive_ratelimit_plugin::RateLimitPlugin;
@@ -10,25 +26,44 @@
 //! let plugins = PluginRegistry::new().register::<RateLimitPlugin>();
 //! ```
 //!
-//! Enable `plugins.rate_limit` in Router YAML and compose the `@rateLimit`
-//! directive into the supergraph, or configure `rules` in YAML. A quota
-//! violation rejects the entire operation before planning. Counters are
-//! process-local unless the optional `redis` feature and a shared endpoint are
-//! both configured.
-//! Use `redis.mode: cluster` for Redis Cluster discovery or `redis.mode: proxy`
-//! for a slot-enforcing endpoint that handles routing. Every mode keeps all
-//! fields in a caller's operation in the same slot for atomic quota checks.
-//! The `aws-iam`, `azure-entra` and `gcp-iam` features each include Redis
-//! support. Enable `cloud-auth` for all three and set `redis.auth.provider`
-//! to select one at runtime. Cloud credentials require a verified TLS URL.
-//! The optional `graphiql` feature selects Router's GraphiQL explorer in
-//! place of Hive Laboratory, removing the build-time npm requirement.
+//! Enable the plugin in Router YAML:
 //!
-//! Decisions, bucket usage and Redis health are recorded as OpenTelemetry
-//! metrics through Router's configured `telemetry.metrics` exporters.
+//! ```yaml
+//! plugins:
+//!   rate_limit:
+//!     enabled: true
+//! ```
 //!
-//! See the [setup guide](https://github.com/davidweterings/hive-ratelimit-plugin#readme)
-//! for Federation SDL, caller identity and storage settings.
+//! Then add `@rateLimit` to fields in your subgraph schemas and compose the
+//! directive into the supergraph, or list fields under `rules` in YAML.
+//! [`Config`] describes every option. The [setup guide] explains Federation
+//! composition, caller identity and Redis storage in detail.
+//!
+//! # Cargo features
+//!
+//! No feature is enabled by default. Without features, counters are kept in
+//! memory.
+//!
+//! | Feature | Adds |
+//! | --- | --- |
+//! | `redis` | Shared counters in Redis or Valkey, as a single server, a cluster or behind a proxy. |
+//! | `aws-iam` | `redis`, and IAM authentication for Amazon ElastiCache and MemoryDB. |
+//! | `azure-entra` | `redis`, and Microsoft Entra authentication for Azure Managed Redis. |
+//! | `gcp-iam` | `redis`, and IAM authentication for Google Cloud Memorystore. |
+//! | `cloud-auth` | All three cloud features. Choose one at runtime with `redis.auth.provider`. |
+//! | `graphiql` | Router's GraphiQL explorer in place of Hive Laboratory, so the build doesn't need npm. |
+//!
+//! Cloud authentication only works over verified TLS, with a `rediss://` URL.
+//!
+//! # Metrics
+//!
+//! The plugin records its decisions, bucket usage and Redis health as
+//! OpenTelemetry metrics. They are exported by the `telemetry.metrics`
+//! exporters configured in Router. See the [metrics reference] for the list.
+//!
+//! [Hive Router]: https://the-guild.dev/graphql/hive/docs/router
+//! [setup guide]: https://github.com/davidweterings/hive-ratelimit-plugin#readme
+//! [metrics reference]: https://github.com/davidweterings/hive-ratelimit-plugin#metrics
 #![forbid(unsafe_code)]
 mod client;
 mod metrics;
@@ -80,20 +115,82 @@ use metrics::Metrics;
 use schema::{Policy, RuleConfig, Settings};
 use store::{Denial, Key, Memory, Receipt, Store};
 
-/// Deserialized from `plugins.rate_limit.config` by Hive Router.
+/// Plugin options, read from `plugins.rate_limit.config` in Router YAML.
 ///
-/// By default, memory holds 100,000 live buckets and the caller is identified
-/// by verified JWT issuer and subject, falling back to the HTTP peer IP.
-/// IPv6 peers share a bucket per /64. Set `trusted_proxies` to read the client
-/// address from `X-Forwarded-For` behind those proxies, and `identity_claims`
-/// to identify JWT callers by other claims, such as a tenant.
-/// Set `require_rules: true` to reject schemas with no rules.
-/// Only configure `identity_header` for a header set by trusted infrastructure;
-/// callers without it fall back to their JWT, then their address.
-/// An operation may address at most 100 distinct buckets and a caller may hold
-/// at most 1,000 live buckets, which bounds the storage one caller can take.
-/// `rules` set field limits in YAML, overriding directives, and `global`
-/// limits every operation of a caller. `bypass` exempts trusted callers.
+/// Every option is optional. With none set, the plugin enforces the
+/// `@rateLimit` directives in the supergraph and keeps counters in memory.
+///
+/// ```yaml
+/// plugins:
+///   rate_limit:
+///     enabled: true
+///     config:
+///       require_rules: true
+///       trusted_proxies: [10.0.0.0/8]
+///       identity_claims: [org_id]
+///       rules:
+///         - field: Query.search
+///           max: 30
+///           window: 1m
+///       global:
+///         max: 1000
+///         window: 1m
+///       bypass:
+///         scopes: [ratelimit:bypass]
+/// ```
+///
+/// # Caller identity
+///
+/// Every caller has their own quota. The plugin identifies a caller by the
+/// first of these that is available:
+///
+/// 1. **`identity_header`**: the value of this request header. Clients can
+///    send any header, so only use one that trusted infrastructure sets.
+/// 2. **A verified JWT**: its issuer and the claims in `identity_claims`, such
+///    as `[org_id]` for one quota per tenant. Use dots for nested claims, such
+///    as `org.id`. If `identity_claims` is empty, or the token lacks one of
+///    the claims, the issuer and subject (`sub`) are used instead.
+/// 3. **The client IP address.** Behind a load balancer, list its networks in
+///    `trusted_proxies` so that the address is read from `X-Forwarded-For`.
+///    IPv6 clients share one quota per `/64` network. Change the prefix
+///    length with `ipv6_prefix`, from 1 to 128.
+///
+/// Callers with none of these share one anonymous quota.
+///
+/// # Rules
+///
+/// - **`rules`** limit fields from YAML, using the directive's arguments in
+///   snake case plus `field: Type.field`. A rule replaces any directive on the
+///   same field, so you can tune limits without recomposing subgraphs.
+/// - **`global`** limits every operation of a caller, whatever it selects. It
+///   accepts `max`, `window`, `message` and `charge`.
+/// - **`bypass`** exempts callers from every limit. A caller is exempt if
+///   their IP address is in one of the `networks`, their verified JWT has one
+///   of the `scopes`, or one of their JWT claims equals the value given in
+///   `claims`.
+/// - **`require_rules`**, when `true`, fails any supergraph load that has no
+///   rules from directives or YAML. Defaults to `false`.
+///
+/// # Storage limits
+///
+/// Callers can create new buckets, for example by varying the arguments
+/// named in `identityArgs`. These options bound the storage they can use.
+///
+/// | Option | Default | Limits |
+/// | --- | --- | --- |
+/// | `max_buckets` | 100,000 | Buckets in memory, across all callers. When full, operations that need a new bucket get HTTP 503. |
+/// | `max_operation_buckets` | 100 | Buckets one operation may use. Larger operations get HTTP 400. |
+/// | `max_caller_buckets` | 1,000 | Buckets one caller may hold at once. Operations that need more get HTTP 429. |
+///
+/// `max_buckets` only applies to memory, including the `local` fallback
+/// for Redis. The other two also apply to Redis.
+///
+/// # Redis
+///
+/// With the `redis` feature, set `redis` to share counters across Router
+/// replicas. See [sharing counters across replicas] for its options.
+///
+/// [sharing counters across replicas]: https://github.com/davidweterings/hive-ratelimit-plugin#3-share-counters-across-replicas-optional
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -112,34 +209,48 @@ pub struct Config {
     redis: Option<shared::RedisConfig>,
 }
 
-/// Callers exempt from every limit: from a trusted network, or with a
-/// verified JWT that has one of the scopes or matches one of the claims.
+/// The `bypass` options. A caller who matches any entry skips every limit.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Bypass {
+    /// Client networks, as CIDR ranges or single addresses.
     networks: Vec<String>,
+    /// Verified JWT scopes, from the `scope` or `scopes` claim.
     scopes: Vec<String>,
+    /// Verified JWT claims by dotted path, with the value they must equal.
     claims: HashMap<String, String>,
 }
 
-/// The client address after trusted proxies, set for every HTTP request.
-struct Peer(IpAddr);
+/// The client IP address after skipping trusted proxies. Stored in the
+/// request context by the HTTP hook.
+struct ClientIp(IpAddr);
 
-/// Charges of `errors` rules, refunded after execution unless they fail.
-struct PendingRefund(Option<(Key, Receipt, operation::Pending)>);
+/// Charges of `charge: errors` rules, kept in the request context from
+/// analysis until execution ends. The execution hook takes them and refunds
+/// every selection that succeeded.
+struct ReservedCharges(Option<(Key, Receipt, operation::PendingRefunds)>);
 
+/// The policy compiled for one supergraph, kept while requests may still
+/// use that supergraph's schema.
 struct Generation {
     schema: Weak<ConsumerSchema>,
     policy: Arc<Policy>,
 }
 
-/// Registers the `rate_limit` plugin for [`hive_router::PluginRegistry`].
+/// The rate limiting plugin, named `rate_limit` in Router YAML.
 ///
-/// The plugin compiles the directives on each schema load. It charges the
-/// normalized operation atomically, sharing counters across Router workers.
+/// Register it with [`hive_router::PluginRegistry`], as shown in the
+/// [crate documentation](crate). Router builds the plugin from [`Config`] at
+/// startup.
+///
+/// Each time Router loads a supergraph, the plugin compiles its `@rateLimit`
+/// directives and YAML rules. A request is checked against the rules of the
+/// supergraph it was validated with, so requests that are in flight during a
+/// reload keep their original limits. All Router workers share one set of
+/// counters, and each operation is charged as a single atomic step.
 pub struct RateLimitPlugin {
-    header: Option<HeaderName>,
-    claims: Vec<String>,
+    identity_header: Option<HeaderName>,
+    identity_claims: Vec<String>,
     trusted_proxies: Vec<IpNet>,
     ipv6_prefix: u8,
     max_operation_buckets: usize,
@@ -148,11 +259,14 @@ pub struct RateLimitPlugin {
     bypass_networks: Vec<IpNet>,
     bypass_scopes: Vec<String>,
     bypass_claims: HashMap<String, String>,
+    /// Policies of the supergraphs that requests may still be using.
     generations: RwLock<Vec<Generation>>,
     dedupe_enabled: bool,
-    next_request: AtomicU64,
+    /// Gives each limited request its own inbound deduplication partition.
+    next_dedupe_partition: AtomicU64,
     store: Arc<Store>,
     metrics: Arc<Metrics>,
+    /// Keeps the observable gauges registered for the plugin's lifetime.
     _gauges: Vec<hive_router::opentelemetry::metrics::ObservableGauge<u64>>,
 }
 
@@ -166,10 +280,10 @@ impl RouterPlugin for RateLimitPlugin {
 
     fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
         let config = payload.config()?;
-        let header = config.identity_header.map(|h| h.parse()).transpose()?;
+        let identity_header = config.identity_header.map(|h| h.parse()).transpose()?;
         let networks = |list: &[String]| {
             list.iter()
-                .map(|net| client::network(net))
+                .map(|net| client::parse_network(net))
                 .collect::<Result<Vec<_>, _>>()
         };
         let trusted_proxies = networks(&config.trusted_proxies)?;
@@ -234,11 +348,11 @@ impl RouterPlugin for RateLimitPlugin {
             .dedupe
             .enabled;
         let store = Arc::new(store);
-        let gauges = Metrics::observe(&meter, Arc::downgrade(&store));
+        let gauges = Metrics::register_gauges(&meter, Arc::downgrade(&store));
         payload.initialize_plugin(Self {
             dedupe_enabled,
-            header,
-            claims: config.identity_claims,
+            identity_header,
+            identity_claims: config.identity_claims,
             trusted_proxies,
             ipv6_prefix,
             max_operation_buckets,
@@ -251,7 +365,7 @@ impl RouterPlugin for RateLimitPlugin {
             metrics,
             _gauges: gauges,
             generations: RwLock::default(),
-            next_request: AtomicU64::new(0),
+            next_dedupe_partition: AtomicU64::new(0),
         })
     }
 
@@ -261,6 +375,8 @@ impl RouterPlugin for RateLimitPlugin {
     ) -> OnSupergraphLoadStartHookResult<'exec> {
         payload.on_end(move |end| {
             let graph = &end.new_supergraph;
+            // A failed compile ends the load, so Router keeps serving the
+            // previous supergraph, or stays unready on the first load.
             let policy = match Policy::compile(&graph.supergraph_schema, &self.settings) {
                 Ok(p) if self.require_rules && p.rule_count == 0 => {
                     return end.end_with_response(Err(GraphQLError::from(
@@ -279,6 +395,7 @@ impl RouterPlugin for RateLimitPlugin {
                 .generations
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            // Drop policies whose schema no request can reach any more.
             active.retain(|g| g.schema.strong_count() > 0);
             active.push(Generation {
                 schema: Arc::downgrade(&graph.planner.consumer_schema),
@@ -301,7 +418,7 @@ impl RouterPlugin for RateLimitPlugin {
                     .map(|v| v.to_str().ok())
                     .collect::<Vec<_>>();
                 let ip = client::resolve(addr.ip(), forwarded.into_iter(), &self.trusted_proxies);
-                payload.context.insert(Peer(ip));
+                payload.context.insert(ClientIp(ip));
             }
             payload.proceed()
         })
@@ -311,8 +428,8 @@ impl RouterPlugin for RateLimitPlugin {
         &'exec self,
         payload: OnGraphQLValidationStartHookPayload<'exec>,
     ) -> OnGraphQLValidationStartHookResult<'exec> {
-        // Match by schema instance, not SDL hash. A reload can change only
-        // directives, and old requests may still be in flight.
+        // Find the policy by schema instance, not by SDL hash. A reload may
+        // change only directives while older requests are still in flight.
         let schema = Arc::downgrade(&payload.schema);
         let policy = self
             .generations
@@ -322,12 +439,14 @@ impl RouterPlugin for RateLimitPlugin {
             .find(|g| g.schema.ptr_eq(&schema))
             .map(|g| g.policy.clone());
         let Some(policy) = policy else {
-            return payload.end_with_graphql_error(unavailable(), StatusCode::SERVICE_UNAVAILABLE);
+            return payload
+                .end_with_graphql_error(unavailable_error(), StatusCode::SERVICE_UNAVAILABLE);
         };
-        if self.dedupe_enabled && policy.limited() && policy.may_limit(&payload.document) {
-            // Inbound deduplication happens before analysis. Each request
-            // needs its own decision, even for simultaneous identical queries.
-            payload.add_inbound_dedupe_partition(self.next_request.fetch_add(1, Ordering::Relaxed));
+        if self.dedupe_enabled && policy.has_limits() && policy.may_limit(&payload.document) {
+            // Router deduplicates identical requests before analysis. Each
+            // limited request needs its own decision, so give it a partition.
+            let partition = self.next_dedupe_partition.fetch_add(1, Ordering::Relaxed);
+            payload.add_inbound_dedupe_partition(partition);
         }
         payload.context.insert(policy);
         payload.proceed()
@@ -338,20 +457,20 @@ impl RouterPlugin for RateLimitPlugin {
         payload: &mut OnGraphqlAnalysisHookPayload<'exec>,
     ) -> OnGraphqlAnalysisHookResult {
         let Some(policy) = payload.context.get_ref::<Arc<Policy>>().map(|p| p.clone()) else {
-            return reject(unavailable(), StatusCode::SERVICE_UNAVAILABLE);
+            return reject(unavailable_error(), StatusCode::SERVICE_UNAVAILABLE);
         };
-        if !policy.limited() {
+        if !policy.has_limits() {
             return OnGraphqlAnalysisHookResult::Proceed;
         }
-        if self.bypassed(payload) {
-            self.metrics.decision("bypassed", None);
+        if self.is_bypassed(payload) {
+            self.metrics.record_decision("bypassed", None);
             return OnGraphqlAnalysisHookResult::Proceed;
         }
-        let caller = self.caller(payload);
+        let caller = self.caller_key(payload);
         let plan = match operation::plan(&policy, payload, caller, self.max_operation_buckets) {
             Ok(plan) => plan,
             Err(operation::Error::TooManyBuckets) => {
-                self.metrics.decision("too_many_buckets", None);
+                self.metrics.record_decision("too_many_buckets", None);
                 return reject(
                     GraphQLError::from_message_and_code(
                         "Operation uses too many distinct rate limits",
@@ -362,12 +481,12 @@ impl RouterPlugin for RateLimitPlugin {
             }
             Err(operation::Error::Invalid(reason)) => {
                 hive_router::tracing::error!(reason, "Rate limit analysis failed");
-                self.metrics.decision("unavailable", None);
-                return reject(unavailable(), StatusCode::SERVICE_UNAVAILABLE);
+                self.metrics.record_decision("unavailable", None);
+                return reject(unavailable_error(), StatusCode::SERVICE_UNAVAILABLE);
             }
         };
         if plan.charges.is_empty() {
-            // No limited field was selected.
+            // The operation selects no limited field.
             return OnGraphqlAnalysisHookResult::Proceed;
         }
         let result = self.store.check(caller, &plan.charges).await;
@@ -379,22 +498,24 @@ impl RouterPlugin for RateLimitPlugin {
             Err(Denial::CallerBuckets) => ("caller_buckets", None),
             Err(Denial::Unavailable) => ("unavailable", None),
         };
-        self.metrics.decision(outcome, field);
+        self.metrics.record_decision(outcome, field);
         match result {
             Ok(receipt) => {
-                // A subscription is charged once, at setup, whatever its events.
+                // A subscription is charged once, when it starts. Its events
+                // are never refunded.
                 let (kind, _) = payload.filtered_operation_for_plan.parts();
-                if plan.refundable() && !matches!(kind, OperationKind::Subscription) {
+                if plan.is_refundable() && !matches!(kind, OperationKind::Subscription) {
+                    let refunds = plan.pending_refunds();
                     payload
                         .context
-                        .insert(PendingRefund(Some((caller, receipt, plan.pending()))));
+                        .insert(ReservedCharges(Some((caller, receipt, refunds))));
                 }
                 OnGraphqlAnalysisHookResult::Proceed
             }
             Err(Denial::Exceeded(i)) => {
                 let rule = plan.charges[i].rule;
                 let mut error = GraphQLError::from_message_and_code(&rule.message, "RATE_LIMITED");
-                if !rule.global() {
+                if !rule.is_global() {
                     error
                         .extensions
                         .extensions
@@ -409,7 +530,9 @@ impl RouterPlugin for RateLimitPlugin {
                 ),
                 StatusCode::TOO_MANY_REQUESTS,
             ),
-            Err(Denial::Unavailable) => reject(unavailable(), StatusCode::SERVICE_UNAVAILABLE),
+            Err(Denial::Unavailable) => {
+                reject(unavailable_error(), StatusCode::SERVICE_UNAVAILABLE)
+            }
         }
     }
 
@@ -417,17 +540,17 @@ impl RouterPlugin for RateLimitPlugin {
         &'exec self,
         payload: OnExecuteStartHookPayload<'exec>,
     ) -> OnExecuteStartHookResult<'exec> {
-        let pending = payload
+        let reserved = payload
             .context
-            .get_mut::<PendingRefund>()
-            .and_then(|mut pending| pending.0.take());
-        let Some((caller, receipt, pending)) = pending else {
+            .get_mut::<ReservedCharges>()
+            .and_then(|mut reserved| reserved.0.take());
+        let Some((caller, receipt, pending)) = reserved else {
             return payload.proceed();
         };
         let store = self.store.clone();
         let metrics = self.metrics.clone();
         payload.on_end(move |end| {
-            let refunds = pending.refunds(&end.errors);
+            let refunds = pending.into_refunds(&end.errors);
             if receipt != Receipt::Uncharged {
                 metrics
                     .refunds
@@ -440,10 +563,11 @@ impl RouterPlugin for RateLimitPlugin {
 }
 
 impl RateLimitPlugin {
-    fn bypassed(&self, req: &OnGraphqlAnalysisHookPayload<'_>) -> bool {
+    /// Whether the caller matches one of the `bypass` entries.
+    fn is_bypassed(&self, req: &OnGraphqlAnalysisHookPayload<'_>) -> bool {
         if !self.bypass_networks.is_empty()
-            && let Some(peer) = req.context.get_ref::<Peer>()
-            && self.bypass_networks.iter().any(|net| net.contains(&peer.0))
+            && let Some(ip) = req.context.get_ref::<ClientIp>()
+            && self.bypass_networks.iter().any(|net| net.contains(&ip.0))
         {
             return true;
         }
@@ -458,15 +582,17 @@ impl RateLimitPlugin {
             .any(|scope| self.bypass_scopes.contains(scope));
         scoped
             || self.bypass_claims.iter().any(|(path, expected)| {
-                claim(claims, path).is_some_and(|value| claim_matches(value, expected))
+                find_claim(claims, path).is_some_and(|value| claim_matches(value, expected))
             })
     }
 
-    // A trusted header comes first, then the verified JWT, then the address.
-    fn caller(&self, req: &OnGraphqlAnalysisHookPayload<'_>) -> Key {
+    /// A hash that identifies the caller, from the trusted header, then the
+    /// verified JWT, then the client IP address. Each source has its own
+    /// label, so values from different sources never collide.
+    fn caller_key(&self, req: &OnGraphqlAnalysisHookPayload<'_>) -> Key {
         let details = &req.client_request_details;
         let mut hash = Sha256::new();
-        if let Some(header) = &self.header
+        if let Some(header) = &self.identity_header
             && let Some(value) = details
                 .headers
                 .get(header.as_str())
@@ -477,9 +603,11 @@ impl RateLimitPlugin {
             return hash.finalize().into();
         }
         if let JwtRequestDetails::Authenticated { claims, .. } = details.jwt.as_ref() {
-            let iss = claim(claims, "iss")
+            let iss = find_claim(claims, "iss")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            // Prefix every value with its length, so that values can't run
+            // into each other.
             let mut jwt = |values: &[&Claim]| {
                 hash.update(b"jwt:");
                 hash.update((iss.len() as u64).to_be_bytes());
@@ -490,21 +618,25 @@ impl RateLimitPlugin {
                     hash.update(value);
                 }
             };
-            // Configured claims identify the caller only when all are present;
-            // otherwise the subject still separates callers.
-            let values: Option<Vec<_>> = self.claims.iter().map(|c| claim(claims, c)).collect();
+            // Use the configured claims only when the token has all of them.
+            // Otherwise the subject still tells callers apart.
+            let values: Option<Vec<_>> = self
+                .identity_claims
+                .iter()
+                .map(|c| find_claim(claims, c))
+                .collect();
             if let Some(values) = values.filter(|v| !v.is_empty()) {
                 jwt(&values);
                 return hash.finalize().into();
             }
-            if let Some(sub) = claim(claims, "sub").filter(|v| v.is_str()) {
+            if let Some(sub) = find_claim(claims, "sub").filter(|v| v.is_str()) {
                 jwt(&[sub]);
                 return hash.finalize().into();
             }
         }
-        if let Some(peer) = req.context.get_ref::<Peer>() {
+        if let Some(ip) = req.context.get_ref::<ClientIp>() {
             hash.update(b"peer:");
-            hash.update(client::bucket(peer.0, self.ipv6_prefix));
+            hash.update(client::address_key(ip.0, self.ipv6_prefix));
         } else {
             hash.update(b"anonymous");
         }
@@ -512,13 +644,14 @@ impl RateLimitPlugin {
     }
 }
 
-/// A claim by dotted path, such as `org.id`.
-fn claim<'a>(claims: &'a Claim, path: &str) -> Option<&'a Claim> {
+/// Finds a claim by its dotted path, such as `org.id`.
+fn find_claim<'a>(claims: &'a Claim, path: &str) -> Option<&'a Claim> {
     path.split('.')
         .try_fold(claims, |value, part| value.get(part))
 }
 
-// Equal as a string, number or boolean, or contained in an array claim.
+/// Whether a claim equals `expected` as a string, number or boolean. A list
+/// claim matches if any of its items does.
 fn claim_matches(value: &Claim, expected: &str) -> bool {
     if let Some(items) = value.as_array() {
         return items.iter().any(|item| claim_matches(item, expected));
@@ -532,17 +665,18 @@ fn claim_matches(value: &Claim, expected: &str) -> bool {
     }
 }
 
-fn unavailable() -> GraphQLError {
+fn unavailable_error() -> GraphQLError {
     GraphQLError::from_message_and_code("Rate limiter unavailable", "RATE_LIMIT_UNAVAILABLE")
 }
 
+/// Ends the request with a single GraphQL error.
 fn reject(error: GraphQLError, status: StatusCode) -> OnGraphqlAnalysisHookResult {
     OnGraphqlAnalysisHookResult::EndWithResponse(
         PlanExecutionOutput::from_graphql_error_to_response(error, status),
     )
 }
 
-/// Not public API: lets `benches/` time the storage hot path without a Router.
+/// Hooks for the benchmarks in `benches/`. Not part of the public API.
 #[doc(hidden)]
 pub mod bench {
     use std::time::Duration;
@@ -552,12 +686,16 @@ pub mod bench {
         store::{self, Charge},
     };
 
+    /// The in-memory store with a single one-minute rule, timed without a
+    /// Router.
     pub struct Memory {
         store: store::Memory,
         rule: Rule,
     }
 
     impl Memory {
+        /// A store whose rule allows `max` units per bucket, with room for
+        /// `buckets` buckets in total and per caller.
         pub fn new(max: u64, buckets: usize) -> Self {
             Self {
                 store: store::Memory::new(buckets, buckets),
@@ -573,18 +711,19 @@ pub mod bench {
             }
         }
 
-        /// Charge one unit to a caller's bucket.
+        /// Charges one unit to a caller's bucket and returns whether it was
+        /// admitted.
         pub fn check(&self, caller: u64, bucket: u64) -> bool {
-            let mut who = [0; 32];
-            who[..8].copy_from_slice(&caller.to_le_bytes());
-            let mut key = who;
+            let mut caller_key = [0; 32];
+            caller_key[..8].copy_from_slice(&caller.to_le_bytes());
+            let mut key = caller_key;
             key[8..16].copy_from_slice(&bucket.to_le_bytes());
             let charge = Charge {
                 key,
                 rule: &self.rule,
                 cost: 1,
             };
-            self.store.check(who, &[charge]).is_ok()
+            self.store.check(caller_key, &[charge]).is_ok()
         }
     }
 }
@@ -597,15 +736,13 @@ mod tests {
     #[test]
     fn claims_resolve_by_path_and_match_scalars_and_arrays() {
         let claims = json!({ "org": { "id": 7, "roles": ["admin", "ops"] }, "staff": true });
-        assert_eq!(claim(&claims, "org.id").and_then(|v| v.as_i64()), Some(7));
-        assert!(claim(&claims, "org.missing").is_none());
-        assert!(claim_matches(claim(&claims, "org.id").unwrap(), "7"));
-        assert!(claim_matches(claim(&claims, "org.roles").unwrap(), "ops"));
-        assert!(!claim_matches(
-            claim(&claims, "org.roles").unwrap(),
-            "guest"
-        ));
-        assert!(claim_matches(claim(&claims, "staff").unwrap(), "true"));
-        assert!(!claim_matches(claim(&claims, "org").unwrap(), "7"));
+        let find = |path| find_claim(&claims, path);
+        assert_eq!(find("org.id").and_then(|v| v.as_i64()), Some(7));
+        assert!(find("org.missing").is_none());
+        assert!(claim_matches(find("org.id").unwrap(), "7"));
+        assert!(claim_matches(find("org.roles").unwrap(), "ops"));
+        assert!(!claim_matches(find("org.roles").unwrap(), "guest"));
+        assert!(claim_matches(find("staff").unwrap(), "true"));
+        assert!(!claim_matches(find("org").unwrap(), "7"));
     }
 }

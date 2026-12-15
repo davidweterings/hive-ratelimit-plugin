@@ -1,6 +1,8 @@
-//! OpenTelemetry instruments. Hive Router installs its configured meter
-//! provider globally before plugins start, so these export through the
-//! Router's own `telemetry.metrics` exporters, OTLP or Prometheus.
+//! OpenTelemetry metrics for the plugin.
+//!
+//! Hive Router installs its meter provider globally before plugins start.
+//! These instruments are therefore exported by the Router's own
+//! `telemetry.metrics` exporters, such as OTLP or Prometheus.
 
 use std::sync::Weak;
 
@@ -11,8 +13,11 @@ use hive_router::opentelemetry::{
 
 use crate::store::Store;
 
+/// The plugin's counters and histograms. Gauges are registered separately
+/// with [`Metrics::register_gauges`].
 pub struct Metrics {
     decisions: Counter<u64>,
+    /// Units refunded by `charge: errors` rules.
     pub refunds: Counter<u64>,
     #[cfg(feature = "redis")]
     pub redis_duration: hive_router::opentelemetry::metrics::Histogram<f64>,
@@ -23,13 +28,14 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// Instruments that record nothing.
+    /// Instruments that record nothing, for tests and standalone stores.
     #[cfg(feature = "redis")]
     pub fn disabled() -> Self {
         use hive_router::opentelemetry::metrics::{MeterProvider, noop::NoopMeterProvider};
         Self::new(&NoopMeterProvider::new().meter_with_scope(scope()))
     }
 
+    /// Creates the instruments on `meter`.
     pub fn new(meter: &Meter) -> Self {
         Self {
             decisions: meter
@@ -42,7 +48,7 @@ impl Metrics {
                 .with_description("Units given back after execution by charge: errors rules")
                 .with_unit("{unit}")
                 .build(),
-            // Hive Router only accepts histograms in s, By or {cost}.
+            // Hive Router only accepts histograms in `s`, `By` or `{cost}`.
             #[cfg(feature = "redis")]
             redis_duration: meter
                 .f64_histogram("hive.rate_limit.redis.duration")
@@ -64,11 +70,13 @@ impl Metrics {
         }
     }
 
-    /// Count a decision: `admitted`, `bypassed`, `limited`, `caller_buckets`,
-    /// `too_many_buckets` or `unavailable`. Only `limited` names the full
-    /// rule's field, or `*` for the global rule; fields come from the schema,
-    /// which bounds the attribute's values.
-    pub fn decision(&self, outcome: &'static str, field: Option<&str>) {
+    /// Counts one decision. `outcome` is `admitted`, `bypassed`, `limited`,
+    /// `caller_buckets`, `too_many_buckets` or `unavailable`.
+    ///
+    /// Only `limited` passes a `field`: the coordinate of the rule that was
+    /// full, or `*` for the global rule. Coordinates come from the schema, not
+    /// from requests, so the number of distinct values stays small.
+    pub fn record_decision(&self, outcome: &'static str, field: Option<&str>) {
         let outcome = KeyValue::new("outcome", outcome);
         match field {
             Some(field) => self
@@ -78,9 +86,12 @@ impl Metrics {
         }
     }
 
-    /// Gauges read from the store at each export. They hold the store weakly,
-    /// so they report nothing once the plugin is gone.
-    pub fn observe(meter: &Meter, store: Weak<Store>) -> Vec<ObservableGauge<u64>> {
+    /// Registers gauges that read the store at each export. Keep the returned
+    /// gauges alive for as long as they should report.
+    ///
+    /// The gauges hold the store weakly, so they report nothing once the
+    /// plugin is dropped.
+    pub fn register_gauges(meter: &Meter, store: Weak<Store>) -> Vec<ObservableGauge<u64>> {
         let (usage, limit) = (store.clone(), store.clone());
         let gauges = vec![
             meter
@@ -91,7 +102,7 @@ impl Metrics {
                 .with_unit("{bucket}")
                 .with_callback(move |gauge| {
                     if let Some((kind, memory)) =
-                        usage.upgrade().as_deref().and_then(Store::memory_kind)
+                        usage.upgrade().as_deref().and_then(Store::local_memory)
                     {
                         gauge.observe(memory.usage() as u64, &[KeyValue::new("store", kind)]);
                     }
@@ -103,9 +114,9 @@ impl Metrics {
                 .with_unit("{bucket}")
                 .with_callback(move |gauge| {
                     if let Some((kind, memory)) =
-                        limit.upgrade().as_deref().and_then(Store::memory_kind)
+                        limit.upgrade().as_deref().and_then(Store::local_memory)
                     {
-                        gauge.observe(memory.limit() as u64, &[KeyValue::new("store", kind)]);
+                        gauge.observe(memory.capacity() as u64, &[KeyValue::new("store", kind)]);
                     }
                 })
                 .build(),
@@ -130,6 +141,7 @@ impl Metrics {
     }
 }
 
+/// The instrumentation scope, named and versioned after this crate.
 pub fn scope() -> InstrumentationScope {
     InstrumentationScope::builder(env!("CARGO_PKG_NAME"))
         .with_version(env!("CARGO_PKG_VERSION"))

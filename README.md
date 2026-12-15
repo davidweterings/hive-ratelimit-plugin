@@ -22,7 +22,7 @@ type Mutation {
 }
 ```
 
-Here, a caller gets 30 searches per minute, 10 product lookups per minute **per ID**, and 100 submitted items per hour. All limits use sliding windows. Run one Router with in-memory counters or share quotas across replicas with standalone or clustered Redis or Valkey.
+Here, a caller gets 30 searches per minute, 10 product lookups per minute **per ID**, and 100 submitted items per hour. All limits use sliding windows. Each limit keeps a separate counter, called a *bucket*, for every caller, and with `identityArgs` for every argument value. Run one Router with in-memory counters or share quotas across replicas with standalone or clustered Redis or Valkey.
 
 This independent community plugin supports the five [Hive Gateway directive arguments](https://the-guild.dev/graphql/hive/docs/gateway/other-features/security/rate-limiting). It targets **Hive Router 0.4.0**. Router [compiles Rust plugins into its binary](https://the-guild.dev/graphql/hive/docs/router/customizations/plugin-system/usage), so you need the included binary or your own custom build. The stock Router image cannot load the plugin from YAML alone.
 
@@ -146,12 +146,12 @@ plugins:
       # identity_claims: [org_id]
 ```
 
-- **Caller identity** defaults to the verified JWT issuer and subject, then the client IP. If neither is available, callers share an anonymous bucket. Set `identity_claims` to identify JWT callers by other claims instead, such as `[org_id]` for a quota per tenant. Use dots for nested claims, such as `org.id`. A token missing any listed claim falls back to its subject. IPv6 clients share one bucket per `/64`, because one host usually controls a whole prefix. Change this with `ipv6_prefix` (1–128).
+- **Caller identity** defaults to the verified JWT issuer and subject, then the client IP. If neither is available, callers share an anonymous bucket. Set `identity_claims` to identify JWT callers by other claims instead, such as `[org_id]` for a quota per tenant. Use dots for nested claims, such as `org.id`. A token missing any listed claim falls back to its subject. IPv6 clients share one bucket per `/64`, because one host usually controls a whole prefix. Change this with `ipv6_prefix`, from 1 to 128.
 - **Proxies.** By default the client IP is the direct HTTP peer, so behind a load balancer all callers share its address. List the load balancer networks in `trusted_proxies`, as CIDR ranges or single addresses. The Router then reads `X-Forwarded-For` from the right, skipping trusted hops, and uses the first address it does not trust. Entries a client adds to the left are ignored. An unreadable entry stops at the last trusted hop. Forwarded headers are never read from untrusted peers.
 - **Trusted headers** are opt-in. Set `identity_header: x-authenticated-user` to identify callers by that header first. Without it, a caller falls back to the JWT, then the client IP. Only use a header that trusted infrastructure sets or validates.
 - **Bounded keys.** A caller controls how many buckets it creates, for example by varying `identityArgs` values or aliases. An operation addressing more than `max_operation_buckets` distinct buckets (default 100) gets HTTP 400 with `RATE_LIMIT_TOO_MANY_BUCKETS`. Repeated fields in one bucket count once. A caller holding `max_caller_buckets` live buckets (default 1,000) gets HTTP 429 with `RATE_LIMITED` for operations needing new ones, until some expire. Both limits apply to memory and Redis. Callers that share an identity, such as the anonymous bucket, share the caller limit.
 - **Schema reloads** compile and validate the new rules before use. An invalid reload keeps the previous schema. On an invalid first load, Router stays unready. `require_rules: true` also rejects a graph with no rules, from directives or YAML. Its default is false.
-- **Memory** is shared across workers in one process and resets on restart. It is split into shards by caller, so concurrent callers rarely wait for each other. `max_buckets` (default 100,000) caps the live buckets across all callers. At capacity, requests needing a new bucket receive HTTP 503, and the Router logs a warning at most every 10 seconds. Active quotas are never silently evicted. Watch `hive.rate_limit.buckets.usage` against `hive.rate_limit.buckets.limit` to see capacity coming; see [Metrics](#metrics). Size `max_buckets` well above `max_caller_buckets` so that no single caller can reach it.
+- **Memory** is shared across workers in one process and resets on restart. It is split into shards by caller, so concurrent callers rarely wait for each other. `max_buckets` (default 100,000) caps the live buckets across all callers. At capacity, requests needing a new bucket receive HTTP 503, and the Router logs a warning at most every 10 seconds. Active quotas are never silently evicted. Watch `hive.rate_limit.buckets.usage` against `hive.rate_limit.buckets.limit` to see it filling up, as described under [Metrics](#metrics). Size `max_buckets` well above `max_caller_buckets` so that no single caller can reach it.
 - **Precision.** Each bucket groups its charges into slots of 1/64 of the window, which keeps its size fixed however busy it is. A charge expires between one window and one window plus 1/64 after it was made, so limits can be up to 1.6% stricter than the window, never looser.
 
 #### Rules in Router YAML
@@ -292,9 +292,9 @@ The Router uses [Application Default Credentials](https://cloud.google.com/docs/
 
 - The [analysis hook](https://the-guild.dev/graphql/hive/docs/router/customizations/plugin-system/hooks#on_graphql_analysis) checks the selected, normalized operation. It handles variables, defaults, fragments and `@skip` / `@include`. Distinct aliases cost separately against the same bucket. Selections merged by Router count once.
 - **The entire operation must fit.** A quota rejection stops sibling fields too and spends no quota. An admitted request still counts if later authorization, planning or execution fails, unless its rule uses `charge: errors` and execution succeeds.
-- Fields are charged per selection, independent of how many rows a resolver returns. Subscription setup counts once. Before execution, abstract types are conservative. An interface query charges the rules of every possible implementation, including rules those types inherit from other interfaces, and concrete selections honor interface rules.
+- Fields are charged per selection, independent of how many rows a resolver returns. Subscription setup counts once. Before execution, the plugin can't know which type an interface field will return, so it assumes any of them. A selection on an interface charges the rules of every type that implements it, including through other interfaces. A selection on an object type also charges the rules of its interfaces.
 - With request deduplication enabled, documents mentioning protected field names, or every document under a `global` rule, get separate partitions. This keeps simultaneous callers from sharing an admission decision.
-- Use Router's configured supergraph. A separately constructed per-request schema that skips the reload hook fails closed. The supported directive name is `@rateLimit`. Gateway's JavaScript callbacks and wildcard configuration are outside the scope of this plugin.
+- Use Router's configured supergraph. If a request uses a schema that the plugin never saw loaded, the plugin rejects it with HTTP 503. The supported directive name is `@rateLimit`. Gateway's JavaScript callbacks and wildcard configuration are outside the scope of this plugin.
 
 ## Metrics
 
@@ -314,12 +314,12 @@ telemetry:
 | `hive.rate_limit.refunds_total` | counter | | Units given back by `charge: errors` rules after a selection succeeded. |
 | `hive.rate_limit.buckets.usage` | gauge | `store`: `memory` or `local_fallback` | Live buckets in this Router's memory. |
 | `hive.rate_limit.buckets.limit` | gauge | `store` | `max_buckets`. Alert well before usage reaches it. |
-| `hive.rate_limit.redis.duration` | histogram, seconds | `script`: `check` or `refund`; `result`: `ok`, `error` or `timeout` | Redis script calls. |
+| `hive.rate_limit.redis.duration` | histogram, seconds | `script` (`check` or `refund`) and `result` (`ok`, `error` or `timeout`) | Redis script calls. |
 | `hive.rate_limit.redis.cached_denials_total` | counter | | Rejections answered from the local cache of full buckets, without Redis. |
 | `hive.rate_limit.redis.fallbacks_total` | counter | `on_error` | Operations decided by `redis.on_error` while Redis failed. |
 | `hive.rate_limit.redis.up` | gauge | | 1 while Redis answers, 0 while the fallback decides. |
 
-Prometheus names replace dots with underscores and add the unit, such as `hive_rate_limit_redis_duration_seconds`. Attribute values come from the schema and configuration, never from callers or arguments, so the number of series stays bounded. Histogram buckets follow Router's `instrumentation.common.histogram.seconds`; its default starts at 5ms, so add smaller buckets to see typical Redis latency. Router's `instrumentation.instruments` setting only accepts Router's own metrics. A Router embedded in another server doesn't export plugin metrics unless that server installs a global OpenTelemetry meter provider.
+Prometheus names replace dots with underscores and add the unit, such as `hive_rate_limit_redis_duration_seconds`. Attribute values come from the schema and configuration, never from callers or arguments, so the number of series stays bounded. Histogram buckets follow Router's `instrumentation.common.histogram.seconds`. Its default starts at 5ms, so add smaller buckets to see typical Redis latency. Router's `instrumentation.instruments` setting only accepts Router's own metrics. A Router embedded in another server doesn't export plugin metrics unless that server installs a global OpenTelemetry meter provider.
 
 ## Embed in a custom Router
 
