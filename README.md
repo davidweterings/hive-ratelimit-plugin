@@ -28,13 +28,15 @@ This independent community plugin supports the five [Hive Gateway directive argu
 
 ## Try it locally
 
-Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. The `redis` feature is optional.
+Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. This command builds with Redis support and uses the GraphiQL explorer so installation requires no npm.
 
 ```sh
-cargo install --locked hive-ratelimit-plugin --features redis
+cargo install --locked hive-ratelimit-plugin --features redis,graphiql
 ```
 
-The example includes a GraphQL subgraph and an already composed supergraph. Only the demo and HTTP tests require Node.js 22+ and npm.
+Both features are optional. Omit `redis` for memory-only storage. Omit `graphiql` to keep Hive Router's default Hive Laboratory explorer, which requires npm and access to the npm registry at build time. The prebuilt [Linux x86-64 binary](https://github.com/davidweterings/hive-ratelimit-plugin/releases/latest) includes Hive Laboratory and Redis support.
+
+The example includes a GraphQL subgraph and an already composed supergraph. Use Node.js 22+ and npm to run the demo and HTTP tests.
 
 ```sh
 git clone https://github.com/davidweterings/hive-ratelimit-plugin.git
@@ -149,7 +151,7 @@ The connection opens on first use. A storage error or timeout returns HTTP 503 w
 ```toml
 [dependencies]
 hive-router = "=0.4.0"
-hive-ratelimit-plugin = { version = "0.1", features = ["redis"] }
+hive-ratelimit-plugin = { version = "0.1.1", features = ["redis"] }
 ```
 
 ```rust

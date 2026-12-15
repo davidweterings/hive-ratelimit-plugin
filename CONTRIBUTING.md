@@ -10,7 +10,7 @@ Use Rustup with the checked-in toolchain, CMake, a native C/C++ toolchain, Node.
 | --- | --- |
 | `./scripts/test` | Rust tests for both feature configurations and a local HTTP run without Docker |
 | `./scripts/test unit` | Sliding-window math, directive validation, the embedded Router and Rust documentation examples |
-| `./scripts/test check` | Formatting, Clippy for both feature configurations and API docs with warnings denied |
+| `./scripts/test check` | Formatting, Clippy for the default and all-feature builds, and Rust-only API docs with warnings denied |
 | `./scripts/test e2e` | A real local subgraph and Router with memory storage, including JWT verification and reloads |
 | `./scripts/test redis` | The optimized Redis-enabled binary, including concurrent traffic across two Router processes and a connection failure |
 | `./scripts/test full` | All static checks and Rust tests, the release HTTP suite with both memory and Redis, and a crates.io dry run |
@@ -21,6 +21,8 @@ For a fast edit loop use `cargo test --locked --lib` or narrow the filter, e.g. 
 The HTTP suite installs locked demo dependencies, assigns ephemeral loopback ports and runs each Router with its own temporary config. To test an existing build, set `ROUTER_BINARY` to its absolute path. For Redis tests, Docker starts an isolated instance and removes it on exit. To use an existing test Redis or Valkey, set `TEST_REDIS_URL` to its URL. The suite creates a random prefix and only writes expiring test keys. Never point it at production.
 
 CI runs the same checks on pushes to main and pull requests. It tests the release binary with Redis and Valkey and archives the tested Linux x86-64 build. Download it from the Actions run and check `sha256sum -c SHA256SUMS` before extracting it. Release builds include Redis support, which remains inactive until configured.
+
+Hive Router uses npm at build time for its default Hive Laboratory explorer. The `graphiql` feature forwards Router's GraphiQL option so environments such as docs.rs can build with Rust tooling alone. The docs check runs with npm deliberately unavailable. Keep it ahead of the other all-feature builds so a clean runner exercises dependency build scripts.
 
 ## Release process for maintainers
 

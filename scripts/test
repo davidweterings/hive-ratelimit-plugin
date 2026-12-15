@@ -5,9 +5,16 @@ cd "$(dirname "$0")/.."
 
 check() {
   cargo fmt --all -- --check
+  # docs.rs has no npm. Ensure a clean docs build never needs the Laboratory build script.
+  (
+    no_npm=$(mktemp -d)
+    trap 'rm -f "$no_npm/npm"; rmdir "$no_npm"' EXIT
+    printf '%s\n' '#!/bin/sh' 'echo "npm is unavailable on docs.rs" >&2' 'exit 1' > "$no_npm/npm"
+    chmod +x "$no_npm/npm"
+    PATH="$no_npm:$PATH" RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --lib --no-deps
+  )
   cargo clippy --locked --all-targets -- -D warnings
   cargo clippy --locked --all-targets --all-features -- -D warnings
-  RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 }
 
 unit() {

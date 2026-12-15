@@ -14,6 +14,8 @@
 //! directive into the supergraph. A quota violation rejects the entire operation
 //! before planning. Counters are process-local unless the optional `redis`
 //! feature and a shared endpoint are both configured.
+//! The optional `graphiql` feature selects Router's GraphiQL explorer in
+//! place of Hive Laboratory, removing the build-time npm requirement.
 //!
 //! See the [setup guide](https://github.com/davidweterings/hive-ratelimit-plugin#readme)
 //! for Federation SDL, caller identity and storage settings.
