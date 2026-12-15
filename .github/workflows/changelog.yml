@@ -1,0 +1,31 @@
+name: Changelog
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Changie
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/miniscruff/changie@v1.27.0
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: ./scripts/check-changelog
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          SKIP_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'skip-changelog') }}
+          RELEASE_VERSION: ${{ inputs.version }}

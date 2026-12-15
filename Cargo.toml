@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["graphql", "hive-router", "rate-limiting", "federation", "redis"]
 categories = ["web-programming", "network-programming"]
 include = [
-    "/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE",
+    "/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/CHANGELOG.md", "/LICENSE",
     "/examples/*.graphql", "/examples/router.config.yaml", "/tests/embedded.rs",
 ]
 

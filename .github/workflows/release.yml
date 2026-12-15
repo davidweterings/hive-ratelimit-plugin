@@ -18,23 +18,9 @@ concurrency:
 jobs:
   verify:
     if: github.repository == 'davidweterings/hive-ratelimit-plugin' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Match the requested release to Cargo.toml
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          python3 - <<'PY'
-          import os, tomllib
-          with open('Cargo.toml', 'rb') as f:
-              version = tomllib.load(f)['package']['version']
-          if os.environ['VERSION'] != version:
-              raise SystemExit(f'Expected version {version}')
-          PY
+    uses: ./.github/workflows/changelog.yml
+    with:
+      version: ${{ inputs.version }}
 
   tests:
     needs: verify
@@ -70,6 +56,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-x86_64
@@ -80,4 +69,4 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "v$VERSION" --generate-notes hive-router-ratelimit-linux-x86_64.tar.gz SHA256SUMS
+            --title "v$VERSION" --notes-file ".changes/v$VERSION.md" hive-router-ratelimit-linux-x86_64.tar.gz SHA256SUMS
