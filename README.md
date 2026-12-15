@@ -54,7 +54,7 @@ The example includes a GraphQL subgraph and an already composed supergraph. Use 
 ```sh
 git clone https://github.com/davidweterings/hive-ratelimit-plugin.git
 cd hive-ratelimit-plugin/examples
-npm ci
+npm ci --ignore-scripts
 npm start
 ```
 

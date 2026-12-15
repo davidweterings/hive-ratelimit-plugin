@@ -42,6 +42,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           components: rustfmt, clippy
+      - run: go run github.com/suzuki-shunsuke/pinact/v5/cmd/pinact@v5.0.2 run --fix=false --no-api
       - run: ./scripts/test check
 
   rust:
@@ -64,12 +65,12 @@ jobs:
     timeout-minutes: 50
     services:
       redis:
-        image: redis:8-alpine
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
         ports:
           - 6379
         options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
       valkey:
-        image: valkey/valkey:8.0
+        image: valkey/valkey:8.0@sha256:c09bb4e75c4e5eef48b288b897055a0f93d8e3b693d1c85eb337f84243f612b2
         ports:
           - 6379
         options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
@@ -95,7 +96,7 @@ jobs:
       - name: Test TLS, cloud authentication, ACLs and cluster routing with Redis and Valkey
         run: |
           ./scripts/test-cluster
-          TEST_REDIS_IMAGE=valkey/valkey:8.0 ./scripts/test-cluster
+          TEST_REDIS_IMAGE=valkey/valkey:8.0@sha256:c09bb4e75c4e5eef48b288b897055a0f93d8e3b693d1c85eb337f84243f612b2 ./scripts/test-cluster
         env:
           ROUTER_BINARY: target/release/hive-router-ratelimit
       - name: Archive the tested Linux binary

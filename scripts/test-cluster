@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ROUTER_BINARY:?Run ./scripts/test cluster to build the Router first}"
+image=${TEST_REDIS_IMAGE:-redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2}
+[[ $image =~ ^[[:alnum:]][^[:space:]]*@sha256:[0-9a-f]{64}$ ]] || {
+  echo 'TEST_REDIS_IMAGE must include a SHA-256 digest' >&2
+  exit 1
+}
 tmp=$(mktemp -d)
 container=
 cleanup() {
@@ -17,7 +22,7 @@ for ((attempt=0; attempt<5; attempt++)); do
   first=$((20000 + RANDOM % 20000))
   last=$((first+3))
   if container=$(docker run --rm -d -p "127.0.0.1:$first-$last:$first-$last" \
-     --entrypoint sleep "${TEST_REDIS_IMAGE:-redis:8-alpine}" 300); then break; fi
+     --entrypoint sleep "$image" 300); then break; fi
   container=
 done
 [[ -n "$container" ]] || { echo 'Cannot start a Redis test container' >&2; exit 1; }

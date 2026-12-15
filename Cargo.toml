@@ -58,5 +58,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-
 name = "throughput"
 harness = false
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [profile.dev]
 debug = 0
