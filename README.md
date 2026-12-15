@@ -47,6 +47,8 @@ Choose the storage and authentication features at build time. Each cloud feature
 
 Omit `graphiql` to keep Hive Router's default Hive Laboratory explorer, which requires npm and access to the npm registry at build time. The prebuilt [Linux x86-64 binary](https://github.com/davidweterings/hive-ratelimit-plugin/releases/latest) includes Hive Laboratory and `cloud-auth`. All storage options beyond memory require explicit configuration.
 
+**Minimal Linux images** need a system CA bundle for Hive Router to load the supergraph, even with in-memory quotas. Install `ca-certificates` in the image or set `SSL_CERT_FILE` to a readable PEM trust bundle. If the Router logs `no native root CA certificates found`, check this bundle first. Configure a private Redis CA separately with `redis.ca_cert_path`.
+
 The example includes a GraphQL subgraph and an already composed supergraph. Use Node.js 22+ and npm to run the demo and HTTP tests.
 
 ```sh
