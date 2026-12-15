@@ -56,6 +56,7 @@ directive @rateLimit(
   message: String
   identityArgs: [String]
   arrayLengthField: String
+  charge: String
 ) on FIELD_DEFINITION
 
 type Query @join__type(graph: DEMO) {
@@ -76,6 +77,13 @@ type Viewer @join__type(graph: DEMO) {
 
 type Mutation @join__type(graph: DEMO) {
   submit(items: [String!]!): Boolean! @rateLimit(max: 3, window: "1m", arrayLengthField: "items")
+  login(user: String!, password: String!): Boolean @rateLimit(
+    max: 2
+    window: "1m"
+    identityArgs: ["user"]
+    charge: "errors"
+    message: "Too many failed attempts."
+  )
 }
 
 input Lookup @join__type(graph: DEMO) {

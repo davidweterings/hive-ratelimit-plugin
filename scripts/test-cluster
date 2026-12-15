@@ -53,7 +53,7 @@ for ((p=first; p<=last; p++)); do
   [[ $(cli "$p" PING) == PONG ]] || { docker exec "$container" cat "/tmp/node-$p.log"; exit 1; }
   # The fourth node rejects cross-slot scripts but permits no topology discovery
   # for the application user, like a proxy that exposes a normal Redis endpoint.
-  access=(+ping +eval +evalsha +time +zrangebyscore +zremrangebyscore +zadd +hget +hset +hdel +hincrby +del +pexpire)
+  access=(+ping +eval +evalsha +time +exists +zrangebyscore +zremrangebyscore +zadd +zrem +zrange +zscore +zcard +hget +hset +hdel +hincrby +del +pexpire +pttl)
   if ((p < last)); then access+=('+cluster|slots' +asking); fi
   [[ $(cli "$p" ACL SETUSER limiter on ">$password" '~test-*' "${access[@]}") == OK ]]
   # Synthetic identities for the local Azure and Google token endpoints.

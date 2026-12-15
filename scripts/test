@@ -67,7 +67,11 @@ e2e() {
   if [[ "${1:-}" == cluster ]]; then
     ./scripts/test-cluster
   else
-    if [[ "$profile" == release ]]; then start_redis; fi
+    if [[ "$profile" == release ]]; then
+      start_redis
+      # Exercise the Lua script directly, including partial eviction.
+      cargo test --locked --all-features --lib shared::tests
+    fi
     node --test tests/router.cjs
   fi
 }

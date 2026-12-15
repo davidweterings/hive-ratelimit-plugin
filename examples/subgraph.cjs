@@ -14,7 +14,11 @@ function subgraph(onRequest = () => {}) {
     viewer: () => ({ email: 'demo@example.com' }),
     product: ({ id }) => ({ id }),
     lookup: ({ input }) => input.userId,
-    submit: () => true
+    submit: () => true,
+    login: ({ password }) => {
+      if (password !== 'secret') throw new Error('Invalid credentials')
+      return true
+    }
   }
   return createServer(async (req, res) => {
     try {

@@ -30,6 +30,11 @@ async function start(t, graph, options = {}) {
   reservation.close()
   if (options.jwks) writeFileSync(resolve(temp, 'keys.json'), JSON.stringify(options.jwks))
   const config = `
+${options.prometheus ? `telemetry:
+  metrics:
+    exporters:
+      - kind: prometheus
+        path: /metrics` : ''}
 ${options.jwks ? `jwt:
   enabled: true
   allowed_algorithms: [RS256]
@@ -55,14 +60,19 @@ plugins:
     enabled: true
     config:
       require_rules: true
-${options.jwks ? '' : '      identity_header: x-test-user'}
-${options.capacity ? '      max_events: 1' : ''}
+${(options.identityHeader ?? !options.jwks) ? '      identity_header: x-test-user' : ''}
+${options.capacity ? '      max_buckets: 1' : ''}
+${options.trusted ? '      trusted_proxies: ' + JSON.stringify(options.trusted) : ''}
+${options.operationBuckets ? '      max_operation_buckets: ' + options.operationBuckets : ''}
+${options.callerBuckets ? '      max_caller_buckets: ' + options.callerBuckets : ''}
+${options.extra ?? ''}
 ${options.redis ? `      redis:
         prefix: ${prefix}
         url_env: TEST_REDIS_URL
 ${redisMode === 'standalone' ? '' : '        mode: ' + JSON.stringify(redisMode)}
 ${options.auth ? '        auth: ' + JSON.stringify(options.auth) : ''}
 ${caCert && !options.outage && !options.untrusted ? '        ca_cert_path: ' + JSON.stringify(resolve(caCert)) : ''}
+${options.onError ? '        on_error: ' + options.onError : ''}
         timeout_ms: 2000` : ''}
 `
   const reload = text => writeFileSync(resolve(temp, 'supergraph.graphql'), text)
@@ -93,9 +103,17 @@ ${caCert && !options.outage && !options.untrusted ? '        ca_cert_path: ' + J
     })
     return { status: response.status, ...await response.json() }
   }
+  // Prometheus samples as { name, labels, value }.
+  async function metrics() {
+    const text = await (await fetch('http://127.0.0.1:' + port + '/metrics')).text()
+    return text.split('\n').filter(l => l && !l.startsWith('#')).map(line => {
+      const [, name, labels = '', value] = line.match(/^(\w+)(?:\{(.*)\})? (\S+)$/)
+      return { name, labels: Object.fromEntries([...labels.matchAll(/(\w+)="([^"]*)"/g)].map(m => [m[1], m[2]])), value: Number(value) }
+    })
+  }
   for (let i = 0; i < 200 && router.exitCode === null; i++) {
     const res = await send('{ping}', 'startup').catch(() => null)
-    if (res?.data?.ping === 'pong') return { send, reload, logs: () => logs }
+    if (res?.data?.ping === 'pong') return { send, reload, metrics, logs: () => logs }
     await delay(50)
   }
   throw new Error('Router did not start\n' + logs)
@@ -105,6 +123,13 @@ function admitted(res) {
   assert.equal(res.status, 200, JSON.stringify(res))
   assert.ok(res.data && !res.errors, JSON.stringify(res))
   return res.data
+}
+
+// The value of the one sample with this name and these labels, or undefined.
+function sample(samples, name, labels = {}) {
+  const found = samples.filter(s => s.name === name && Object.entries(labels).every(([k, v]) => s.labels[k] === v))
+  assert.ok(found.length <= 1, name + ' ' + JSON.stringify(found))
+  return found[0]?.value
 }
 
 function denied(res, field) {
@@ -176,6 +201,30 @@ for (const mode of ['memory', 'inline literals', ...(process.env.TEST_REDIS_URL 
       admitted(await send('{viewer{email} a:search b:search}', 'batch'))
       denied(await send('{search}', 'batch'), 'Query.search')
     })
+    await t.test('only failed logins count, and attempts in flight are reserved', async () => {
+      const login = (user, password) => send('mutation($u:String!,$p:String!){login(user:$u,password:$p)}', 'login', { u: user, p: password })
+      // Redis refunds run after the response, so allow them to land.
+      const settle = () => delay(redis ? 100 : 0)
+      for (let i = 0; i < 3; i++) {
+        assert.equal(admitted(await login('ada', 'secret')).login, true)
+        await settle()
+      }
+      for (let i = 0; i < 2; i++) {
+        const res = await login('ada', 'wrong')
+        assert.equal(res.status, 200, JSON.stringify(res))
+        assert.equal(res.data.login, null, JSON.stringify(res))
+        assert.ok(res.errors.length, JSON.stringify(res))
+        await settle()
+      }
+      assert.equal(denied(await login('ada', 'secret'), 'Mutation.login'), 'Too many failed attempts.')
+      admitted(await login('grace', 'secret'))
+      await settle()
+      // Parallel guesses can't outrun the limit: each one holds its charge.
+      const before = requests
+      const burst = await Promise.all(Array.from({ length: 10 }, () => login('burst', 'wrong')))
+      assert.equal(burst.filter(r => r.status === 429).length, 8)
+      assert.equal(requests - before, 2)
+    })
     if (redis) await t.test('multi-field accounting across callers and routers', async () => {
       const users = Array.from({ length: 48 }, (_, i) => 'shard-' + i)
       const query = '{a:product(id:1){id} b:product(id:2){id} search}'
@@ -245,9 +294,9 @@ test('default caller uses verified issuer and subject, then peer IP', async t =>
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const jwks = { keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'local', alg: 'RS256', use: 'sig' }] }
   const encode = obj => Buffer.from(JSON.stringify(obj)).toString('base64url')
-  function auth(sub, iss = 'one') {
+  function auth(sub, iss = 'one', extra = {}) {
     const header = encode({ kid: 'local', alg: 'RS256' })
-    const claims = encode({ sub, iss, jti: randomUUID(), exp: Math.floor(Date.now() / 1000) + 60 })
+    const claims = encode({ sub, iss, jti: randomUUID(), exp: Math.floor(Date.now() / 1000) + 60, ...extra })
     const data = header + '.' + claims
     const signature = sign('RSA-SHA256', Buffer.from(data), privateKey).toString('base64url')
     return { authorization: 'Bearer ' + data + '.' + signature }
@@ -263,10 +312,146 @@ test('default caller uses verified issuer and subject, then peer IP', async t =>
   admitted(await send(query, auth('one', 'two')))
   admitted(await send(query, { 'x-forwarded-for': '192.0.2.1' }))
   denied(await send(query, { 'x-forwarded-for': '192.0.2.2' }), 'Viewer.email')
+
+  // A trusted header wins, and callers without it keep their JWT identity.
+  const headed = (await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port), { jwks, identityHeader: true })).send
+  admitted(await headed(query, auth('one')))
+  denied(await headed(query, auth('one')), 'Viewer.email')
+  admitted(await headed(query, { ...auth('one'), 'x-test-user': 'header' }))
+  denied(await headed(query, { ...auth('two'), 'x-test-user': 'header' }), 'Viewer.email')
+  admitted(await headed(query, auth('two')))
+
+  // Tenants share a quota; callers without the claim keep their own.
+  const extra = `      identity_claims: [org.id]
+      bypass:
+        scopes: [ratelimit:bypass]
+        claims: { roles: admin }`
+  const tenant = (await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port), { jwks, extra })).send
+  admitted(await tenant(query, auth('a', 'one', { org: { id: 'acme' } })))
+  denied(await tenant(query, auth('b', 'one', { org: { id: 'acme' } })), 'Viewer.email')
+  admitted(await tenant(query, auth('b', 'one', { org: { id: 'other' } })))
+  admitted(await tenant(query, auth('c')))
+  denied(await tenant(query, auth('c')), 'Viewer.email')
+  admitted(await tenant(query, auth('d', 'one', { org: { id: 'acme' }, scope: 'read ratelimit:bypass' })))
+  admitted(await tenant(query, auth('e', 'one', { org: { id: 'acme' }, roles: ['user', 'admin'] })))
+  denied(await tenant(query, auth('f', 'one', { org: { id: 'acme' }, roles: ['user'] })), 'Viewer.email')
+})
+
+test('YAML rules, global operation limit and network bypass', async t => {
+  const server = subgraph()
+  const port = await listen(server)
+  t.after(() => server.close())
+  const graph = sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port)
+  const extra = `      rules:
+        - field: Query.search
+          max: 1
+          message: From YAML
+        - field: Query.ping
+          max: 100
+      global:
+        max: 3
+        message: Too many operations
+      bypass:
+        networks: [192.0.2.0/24]`
+  const { send } = await start(t, graph, { trusted: ['127.0.0.1'], extra })
+  admitted(await send('{search}', 'yaml'))
+  assert.equal(denied(await send('{search}', 'yaml'), 'Query.search'), 'From YAML')
+  for (let i = 0; i < 3; i++) admitted(await send('{ping}', 'global'))
+  const res = await send('{ping}', 'global')
+  assert.equal(res.status, 429, JSON.stringify(res))
+  assert.deepEqual(res.errors[0].extensions, { code: 'RATE_LIMITED' })
+  assert.equal(res.errors[0].message, 'Too many operations')
+  admitted(await send('{ping}', { 'x-test-user': 'global', 'x-forwarded-for': '192.0.2.7' }))
+  admitted(await send('{ping}', 'someone-else'))
+})
+
+test('client address behind trusted proxies', async t => {
+  const server = subgraph()
+  const port = await listen(server)
+  t.after(() => server.close())
+  const graph = sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port)
+  const { send } = await start(t, graph, { identityHeader: false, trusted: ['127.0.0.0/8', '10.0.0.0/8'] })
+  const query = '{viewer{email}}'
+  admitted(await send(query, { 'x-forwarded-for': '192.0.2.1, 10.0.0.1' }))
+  // A client-supplied entry left of the real client is ignored.
+  denied(await send(query, { 'x-forwarded-for': '6.6.6.6, 192.0.2.1' }), 'Viewer.email')
+  admitted(await send(query, { 'x-forwarded-for': '192.0.2.2' }))
+  // IPv6 clients in one /64 share a bucket.
+  admitted(await send(query, { 'x-forwarded-for': '2001:db8:0:1::1' }))
+  denied(await send(query, { 'x-forwarded-for': '2001:db8:0:1::2' }), 'Viewer.email')
+  admitted(await send(query, { 'x-forwarded-for': '2001:db8:0:2::1' }))
+})
+
+for (const redis of [false, ...(process.env.TEST_REDIS_URL ? [true] : [])]) test(redis ? 'Redis bounds distinct buckets per operation and caller' : 'distinct buckets per operation and per caller are bounded', async t => {
+  const server = subgraph()
+  const port = await listen(server)
+  t.after(() => server.close())
+  const graph = sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port)
+  const { send } = await start(t, graph, { redis, operationBuckets: 2, callerBuckets: 3 })
+  const res = await send('{a:product(id:1){id} b:product(id:2){id} c:product(id:3){id}}', 'wide')
+  assert.equal(res.status, 400, JSON.stringify(res))
+  assert.equal(res.errors[0].extensions.code, 'RATE_LIMIT_TOO_MANY_BUCKETS')
+  // Repeating a bucket does not count against the operation bound.
+  admitted(await send('{a:search b:search product(id:1){id}}', 'many'))
+  admitted(await send('{product(id:2){id}}', 'many'))
+  const full = await send('{product(id:3){id}}', 'many')
+  assert.equal(full.status, 429, JSON.stringify(full))
+  assert.equal(full.errors[0].extensions.code, 'RATE_LIMITED')
+  // A quota violation is still reported as such.
+  denied(await send('{search}', 'many'), 'Query.search')
+  admitted(await send('{product(id:3){id}}', 'someone-else'))
+})
+
+for (const redis of [false, ...(process.env.TEST_REDIS_URL ? [true] : [])]) test(redis ? 'Redis metrics through the Router exporter' : 'metrics through the Router exporter', async t => {
+  const server = subgraph()
+  const port = await listen(server)
+  t.after(() => server.close())
+  const graph = sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port)
+  const { send, metrics } = await start(t, graph, { redis, prometheus: true, operationBuckets: 2 })
+  const user = 'metrics-' + randomUUID()
+  admitted(await send('{search}', user))
+  admitted(await send('{search}', user))
+  denied(await send('{search}', user), 'Query.search')
+  const wide = await send('{a:product(id:1){id} b:product(id:2){id} c:product(id:3){id}}', user)
+  assert.equal(wide.status, 400, JSON.stringify(wide))
+  // A failed login keeps its unit; a successful one is refunded.
+  await send('mutation{login(user:"m",password:"wrong")}', user)
+  admitted(await send('mutation{login(user:"m",password:"secret")}', user))
+  // Unprotected operations are not counted.
+  admitted(await send('{ping}', user))
+  let samples
+  for (let i = 0; i < 50; i++) {
+    samples = await metrics()
+    if (sample(samples, 'hive_rate_limit_refunds_total') === 1 && (!redis || sample(samples, 'hive_rate_limit_redis_duration_seconds_count', { script: 'refund', result: 'ok' }) === 1)) break
+    await delay(50)
+  }
+  const decisions = outcome => sample(samples, 'hive_rate_limit_decisions_total', { outcome })
+  assert.equal(decisions('admitted'), 4)
+  assert.equal(sample(samples, 'hive_rate_limit_decisions_total', { outcome: 'limited', field: 'Query.search' }), 1)
+  assert.equal(decisions('too_many_buckets'), 1)
+  assert.equal(decisions('unavailable'), undefined)
+  assert.equal(sample(samples, 'hive_rate_limit_refunds_total'), 1)
+  if (redis) {
+    assert.equal(sample(samples, 'hive_rate_limit_redis_up'), 1)
+    assert.equal(sample(samples, 'hive_rate_limit_redis_duration_seconds_count', { script: 'check', result: 'ok' }), 5)
+    assert.equal(sample(samples, 'hive_rate_limit_redis_duration_seconds_count', { script: 'refund', result: 'ok' }), 1)
+    assert.equal(sample(samples, 'hive_rate_limit_buckets_limit', { store: 'memory' }), undefined)
+  } else {
+    assert.equal(sample(samples, 'hive_rate_limit_buckets_limit', { store: 'memory' }), 100000)
+    // search, plus the failed login's bucket; the startup user's ping is unprotected.
+    assert.equal(sample(samples, 'hive_rate_limit_buckets_usage', { store: 'memory' }), 2)
+  }
+  // A full bucket rejects again without a round trip.
+  denied(await send('{search}', user), 'Query.search')
+  if (redis) assert.equal(sample(await metrics(), 'hive_rate_limit_redis_cached_denials_total'), 1)
 })
 
 const failureCases = [['memory capacity', { capacity: true }]]
-if (process.env.TEST_REDIS_URL) failureCases.push(['Redis outage', { redis: true, outage: true }])
+if (process.env.TEST_REDIS_URL) {
+  failureCases.push(['Redis outage', { redis: true, outage: true }])
+  failureCases.push(['Redis outage with local fallback', { redis: true, outage: true, onError: 'local' }])
+  failureCases.push(['Redis outage admitting everything', { redis: true, outage: true, onError: 'allow' }])
+}
 // Only the disposable cluster has a CA known to be outside the system trust store.
 if (process.env.TEST_REDIS_PRIVATE_CA === '1') failureCases.push(['Redis untrusted certificate', { redis: true, untrusted: true }])
 for (const [name, options] of failureCases) {
@@ -274,11 +459,27 @@ for (const [name, options] of failureCases) {
     const server = subgraph()
     const port = await listen(server)
     t.after(() => server.close())
-    const { send } = await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port), options)
+    const { send, metrics, logs } = await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port), { ...options, prometheus: true })
+    if (options.onError === 'local') {
+      admitted(await send('{search}', 'second'))
+      admitted(await send('{search}', 'second'))
+      denied(await send('{search}', 'second'), 'Query.search')
+      const samples = await metrics()
+      assert.equal(sample(samples, 'hive_rate_limit_redis_up'), 0)
+      assert.equal(sample(samples, 'hive_rate_limit_redis_fallbacks_total', { on_error: 'local' }), 3)
+      assert.equal(sample(samples, 'hive_rate_limit_buckets_usage', { store: 'local_fallback' }), 1)
+      return
+    }
+    if (options.onError === 'allow') {
+      for (let i = 0; i < 4; i++) admitted(await send('{search}', 'second'))
+      return
+    }
     if (options.capacity) admitted(await send('{search}', 'first'))
     const res = await send('{search}', 'second')
     assert.equal(res.status, 503)
     assert.equal(res.errors[0].extensions.code, 'RATE_LIMIT_UNAVAILABLE')
     admitted(await send('{ping}', 'second'))
+    assert.equal(sample(await metrics(), 'hive_rate_limit_decisions_total', { outcome: 'unavailable' }), 1)
+    if (options.capacity) assert.match(logs(), /Rate limit memory is full/)
   })
 }
