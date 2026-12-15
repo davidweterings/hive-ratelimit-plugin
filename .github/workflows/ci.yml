@@ -1,0 +1,93 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+
+jobs:
+  quality:
+    name: Format, Clippy and docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rustfmt, clippy
+      - run: ./scripts/test check
+
+  rust:
+    name: Rust tests and packaged crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - name: Unit, embedded Router and documentation tests
+        run: ./scripts/test unit
+      - name: Verify the crates.io archive with all features
+        run: ./scripts/package-check
+
+  e2e:
+    name: Release binary with Redis and Valkey
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      valkey:
+        image: valkey/valkey:8.0
+        ports:
+          - 6379
+        options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/package-lock.json
+      - name: Compose schema and test the release binary against Redis
+        run: ./scripts/test redis
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
+      - name: Repeat against Valkey
+        run: node --test tests/router.cjs
+        env:
+          ROUTER_BINARY: target/release/hive-router-ratelimit
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
+      - name: Archive the tested Linux binary
+        run: |
+          tar -czf hive-router-ratelimit-linux-x86_64.tar.gz LICENSE -C target/release hive-router-ratelimit
+          sha256sum hive-router-ratelimit-linux-x86_64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: |
+            hive-router-ratelimit-linux-x86_64.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Catch accidentally omitted Lua/fixtures and files pulled in by npm or local tools.
+files=$(cargo package --locked --list --allow-dirty)
+while IFS= read -r path; do
+  case "$path" in
+    .cargo_vcs_info.json|Cargo.toml|Cargo.toml.orig|Cargo.lock|LICENSE|README.md|\
+    examples/subgraph.graphql|examples/supergraph.graphql|examples/router.config.yaml|\
+    src/*.rs|src/window.lua|tests/embedded.rs) ;;
+    *) echo "Unexpected crate file: $path" >&2; exit 1 ;;
+  esac
+done <<< "$files"
+for path in LICENSE README.md src/window.lua examples/supergraph.graphql tests/embedded.rs; do
+  if [[ $'\n'"$files"$'\n' != *$'\n'"$path"$'\n'* ]]; then
+    echo "Missing crate file: $path" >&2
+    exit 1
+  fi
+done
+cargo publish --dry-run --locked --allow-dirty --all-features

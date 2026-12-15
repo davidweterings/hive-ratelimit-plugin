@@ -1,0 +1,11 @@
+http:
+  host: 127.0.0.1
+  port: 4000
+supergraph:
+  source: file
+  path: ./supergraph.graphql
+plugins:
+  rate_limit:
+    enabled: true
+    config:
+      require_rules: true

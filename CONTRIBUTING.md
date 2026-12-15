@@ -1,0 +1,36 @@
+# Contributing
+
+Issues and pull requests are welcome. For a behavior change, include a small schema, the operation, and the expected response. Remove real tokens, caller identifiers and private schemas from examples.
+
+## Run the checks
+
+Use Rustup with the checked-in toolchain, CMake, a native C/C++ toolchain, Node.js 22+ and npm. Run these commands from the repository root. The first build compiles Hive Router and may take several minutes.
+
+| Command | What it exercises |
+| --- | --- |
+| `./scripts/test` | Rust tests for both feature configurations and a local HTTP run without Docker |
+| `./scripts/test unit` | Sliding-window math, directive validation, the embedded Router and Rust documentation examples |
+| `./scripts/test check` | Formatting, Clippy for both feature configurations and API docs with warnings denied |
+| `./scripts/test e2e` | A real local subgraph and Router with memory storage, including JWT verification and reloads |
+| `./scripts/test redis` | The optimized Redis-enabled binary, including concurrent traffic across two Router processes and a connection failure |
+| `./scripts/test full` | All static checks and Rust tests, the release HTTP suite with both memory and Redis, and a crates.io dry run |
+| `./scripts/package-check` | Archive contents and compilation of the unpacked crate with all features |
+
+For a fast edit loop use `cargo test --locked --lib` or narrow the filter, e.g. `cargo test --locked store::tests`. Run `cargo fmt --all` before committing. After changing the example SDL, run `npm --prefix examples ci` and `npm --prefix examples run compose`. Commit both GraphQL files. Tests reject a stale generated supergraph.
+
+The HTTP suite installs locked demo dependencies, assigns ephemeral loopback ports and runs each Router with its own temporary config. To test an existing build, set `ROUTER_BINARY` to its absolute path. For Redis tests, Docker starts an isolated instance and removes it on exit. To use an existing test Redis or Valkey, set `TEST_REDIS_URL` to its URL. The suite creates a random prefix and only writes expiring test keys. Never point it at production.
+
+CI runs the same checks on pushes to main and pull requests. It tests the release binary with Redis and Valkey and archives the tested Linux x86-64 build. Download it from the Actions run and check `sha256sum -c SHA256SUMS` before extracting it. Release builds include Redis support, which remains inactive until configured.
+
+## Release process for maintainers
+
+The crate and binary share the version in `Cargo.toml`. Keep `hive-router` pinned and update the README compatibility statement when changing it. Changes to the caller key, cost, failure behavior or default storage can affect existing quotas. Include these changes in the release notes.
+
+1. Update the version, refresh `Cargo.lock`, run `./scripts/test full` and review `cargo package --list --locked`. Merge the release commit into main.
+2. Before the first automated release, register the repository in the crate's [Trusted Publishing settings](https://crates.io/docs/trusted-publishing). Set the owner to `davidweterings`, repository to `hive-ratelimit-plugin`, workflow to `release.yml` and environment to `crates-io`. No long-lived registry token belongs in GitHub.
+3. Run **Release** from GitHub Actions on main with the exact crate version, without a leading `v`. The workflow checks the version, runs CI at the selected commit and obtains a temporary crates.io credential. Only the publish job requests an identity token.
+4. Verify the crate, generated API docs and GitHub release. If publication succeeded but uploading the GitHub release failed, use the tested artifacts from that workflow run to finish the GitHub release at the same commit. A published crate version cannot be overwritten.
+
+The initial crates.io release requires a local authenticated `cargo publish --locked`. See [Cargo publishing](https://doc.rust-lang.org/cargo/reference/publishing.html).
+
+By contributing you agree to license your contribution under the project's [MIT license](LICENSE).

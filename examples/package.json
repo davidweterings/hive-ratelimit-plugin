@@ -1,0 +1,13 @@
+{
+  "name": "hive-rate-limit-demo",
+  "private": true,
+  "scripts": {
+    "compose": "node compose.cjs",
+    "start": "node subgraph.cjs",
+    "test": "node --test ../tests/router.cjs"
+  },
+  "dependencies": {
+    "@theguild/federation-composition": "0.29.0",
+    "graphql": "16.15.0"
+  }
+}

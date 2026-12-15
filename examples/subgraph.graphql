@@ -1,0 +1,38 @@
+extend schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@composeDirective"])
+  @link(url: "https://the-guild.dev/graphql/mesh/spec/v1.0", import: ["@rateLimit"])
+  @composeDirective(name: "@rateLimit")
+
+directive @rateLimit(
+  max: Int
+  window: String
+  message: String
+  identityArgs: [String]
+  arrayLengthField: String
+) on FIELD_DEFINITION
+
+type Query {
+  ping: String!
+  search: String @rateLimit(max: 2, window: "1m", message: "Please slow down.")
+  product(id: ID!): Product @rateLimit(max: 1, window: "1m", identityArgs: ["id"])
+  viewer: Viewer
+  lookup(input: Lookup!): String @rateLimit(max: 1, identityArgs: ["input.userId"])
+}
+
+input Lookup {
+  userId: ID! = "guest"
+  filter: String
+}
+
+type Product {
+  id: ID!
+}
+
+type Viewer {
+  email: String @rateLimit(max: 1)
+}
+
+type Mutation {
+  submit(items: [String!]!): Boolean! @rateLimit(max: 3, window: "1m", arrayLengthField: "items")
+}

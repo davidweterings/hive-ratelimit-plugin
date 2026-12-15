@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# The same entry points run locally and on GitHub Actions.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check() {
+  cargo fmt --all -- --check
+  cargo clippy --locked --all-targets -- -D warnings
+  cargo clippy --locked --all-targets --all-features -- -D warnings
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+}
+
+unit() {
+  cargo test --locked
+  cargo test --locked --all-features
+}
+
+prepare_demo() {
+  npm --prefix examples ci --ignore-scripts --no-fund --no-audit
+  node examples/compose.cjs --check
+}
+
+# A developer can supply an isolated Redis endpoint instead of running Docker.
+start_redis() {
+  if [[ -n "${TEST_REDIS_URL:-}" ]]; then return; fi
+  local port
+  container_id=$(docker run --rm --detach --publish 127.0.0.1::6379 \
+    "${TEST_REDIS_IMAGE:-redis:8-alpine}" redis-server --save '' --appendonly no)
+  trap 'docker stop "$container_id" >/dev/null' EXIT
+  port=$(docker port "$container_id" 6379/tcp)
+  export TEST_REDIS_URL="redis://$port"
+  for ((i=0; i<60; i++)); do
+    if [[ $(docker exec "$container_id" redis-cli ping 2>/dev/null) == PONG ]]; then return; fi
+    sleep 0.5
+  done
+  echo 'Redis failed to start' >&2
+  exit 1
+}
+
+e2e() {
+  local profile=debug
+  if [[ "${1:-}" == redis ]]; then
+    profile=release
+  else
+    unset TEST_REDIS_URL
+  fi
+  if [[ -z "${ROUTER_BINARY:-}" ]]; then
+    if [[ "$profile" == release ]]; then
+      cargo build --release --locked --features redis
+    else
+      cargo build --locked
+    fi
+    export ROUTER_BINARY="${CARGO_TARGET_DIR:-target}/$profile/hive-router-ratelimit"
+  fi
+  prepare_demo
+  if [[ "$profile" == release ]]; then start_redis; fi
+  node --test tests/router.cjs
+}
+
+case "${1:-test}" in
+  check) check ;;
+  unit) unit ;;
+  e2e) e2e ;;
+  redis) e2e redis ;;
+  test) unit; e2e ;;
+  full) check; unit; e2e redis; ./scripts/package-check ;;
+  *) echo "Usage: $0 [test|check|unit|e2e|redis|full]" >&2; exit 2 ;;
+esac
