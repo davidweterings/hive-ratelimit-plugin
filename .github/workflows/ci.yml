@@ -32,7 +32,7 @@ jobs:
       - run: cargo check --locked --all-targets --all-features
 
   quality:
-    name: Format, Clippy and docs
+    name: Format, feature isolation, Clippy and docs
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -92,7 +92,7 @@ jobs:
         env:
           ROUTER_BINARY: target/release/hive-router-ratelimit
           TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
-      - name: Test TLS, ACLs and cluster routing with Redis and Valkey
+      - name: Test TLS, cloud authentication, ACLs and cluster routing with Redis and Valkey
         run: |
           ./scripts/test-cluster
           TEST_REDIS_IMAGE=valkey/valkey:8.0 ./scripts/test-cluster

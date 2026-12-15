@@ -61,6 +61,7 @@ ${options.redis ? `      redis:
         prefix: ${prefix}
         url_env: TEST_REDIS_URL
 ${redisMode === 'standalone' ? '' : '        mode: ' + JSON.stringify(redisMode)}
+${options.auth ? '        auth: ' + JSON.stringify(options.auth) : ''}
 ${caCert && !options.outage && !options.untrusted ? '        ca_cert_path: ' + JSON.stringify(resolve(caCert)) : ''}
         timeout_ms: 2000` : ''}
 `
@@ -68,8 +69,8 @@ ${caCert && !options.outage && !options.untrusted ? '        ca_cert_path: ' + J
   reload(graph)
   writeFileSync(resolve(temp, 'router.config.yaml'), config)
   // Keep the test isolated from a developer's real supergraph and credentials.
-  const env = { PATH: process.env.PATH, HOST: '127.0.0.1', PORT: String(port) }
-  if (options.redis) env.TEST_REDIS_URL = process.env.TEST_REDIS_URL
+  const env = { PATH: process.env.PATH, HOST: '127.0.0.1', PORT: String(port), HOME: temp, ...options.authEnv }
+  if (options.redis) env.TEST_REDIS_URL = options.url ?? process.env.TEST_REDIS_URL
   if (options.outage) env.TEST_REDIS_URL = 'redis://127.0.0.1:1'
   const router = spawn(binary, [], { cwd: temp, env })
   let logs = ''
@@ -111,6 +112,10 @@ function denied(res, field) {
   assert.deepEqual(res.errors[0].extensions, { code: 'RATE_LIMITED', field })
   assert.equal(res.data, undefined)
   return res.errors[0].message
+}
+
+if (process.env.TEST_REDIS_TLS_FIXTURE) {
+  require('./cloud-auth.cjs')({ listen, start, admitted, denied, sdl, redisMode })
 }
 
 for (const mode of ['memory', 'inline literals', ...(process.env.TEST_REDIS_URL ? ['redis'] : [])]) {

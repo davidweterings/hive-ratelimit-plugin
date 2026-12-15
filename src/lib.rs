@@ -17,6 +17,9 @@
 //! Use `redis.mode: cluster` for Redis Cluster discovery or `redis.mode: proxy`
 //! for a slot-enforcing endpoint that handles routing. Both keep all fields
 //! in a caller's operation in the same slot for atomic quota checks.
+//! The `aws-iam`, `azure-entra` and `gcp-iam` features each include Redis
+//! support. Enable `cloud-auth` for all three and set `redis.auth.provider`
+//! to select one at runtime. Cloud credentials require a verified TLS URL.
 //! The optional `graphiql` feature selects Router's GraphiQL explorer in
 //! place of Hive Laboratory, removing the build-time npm requirement.
 //!

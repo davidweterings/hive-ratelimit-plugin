@@ -34,7 +34,18 @@ Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. Develop
 cargo install --locked hive-ratelimit-plugin --features redis,graphiql
 ```
 
-Both features are optional. Omit `redis` for memory-only storage. Omit `graphiql` to keep Hive Router's default Hive Laboratory explorer, which requires npm and access to the npm registry at build time. The prebuilt [Linux x86-64 binary](https://github.com/davidweterings/hive-ratelimit-plugin/releases/latest) includes Hive Laboratory and Redis support.
+Choose the storage and authentication features at build time. Each cloud feature includes Redis and pulls in only the selected provider's SDK. For example, use `--features gcp-iam,graphiql` for Google Cloud. See [cloud authentication](#cloud-authentication) for the corresponding Router YAML.
+
+| Cargo feature | Included support |
+| --- | --- |
+| None (default) | In-memory counters |
+| `redis` | Redis and Valkey, including passwords, TLS, proxies and clusters |
+| `aws-iam` | IAM for ElastiCache and MemoryDB |
+| `azure-entra` | Microsoft Entra for Azure Managed Redis |
+| `gcp-iam` | IAM for Memorystore for Redis Cluster and Memorystore for Valkey |
+| `cloud-auth` | All three cloud features |
+
+Omit `graphiql` to keep Hive Router's default Hive Laboratory explorer, which requires npm and access to the npm registry at build time. The prebuilt [Linux x86-64 binary](https://github.com/davidweterings/hive-ratelimit-plugin/releases/latest) includes Hive Laboratory and `cloud-auth`. All storage options beyond memory require explicit configuration.
 
 The example includes a GraphQL subgraph and an already composed supergraph. Use Node.js 22+ and npm to run the demo and HTTP tests.
 
@@ -120,7 +131,7 @@ plugins:
 
 ### 3. Share counters across replicas (optional)
 
-Enable the `redis` Cargo feature. Set `RATE_LIMIT_REDIS_URL` in the Router environment to the write or discovery URL, for example `rediss://user:password@cache.example.com:6379`. Percent-encode credentials. Replace the memory configuration with the following and choose the mode for your endpoint.
+Enable `redis` or one of the cloud features. Set `RATE_LIMIT_REDIS_URL` in the Router environment to the write or discovery URL. With a password, use a URL like `rediss://user:password@cache.example.com:6379` and percent-encode credentials. For [cloud authentication](#cloud-authentication), use a credential-free URL such as `rediss://cache.example.com:6379`. Replace the memory configuration with the following and choose the mode for your endpoint.
 
 ```yaml
 plugins:
@@ -152,18 +163,65 @@ These settings follow the providers' documented protocols. CI tests real Redis a
 
 | Service | Mode and endpoint |
 | --- | --- |
-| Google Cloud [Memorystore for Redis](https://docs.cloud.google.com/memorystore/docs/redis/supported-commands) or [Valkey with cluster mode disabled](https://docs.cloud.google.com/memorystore/docs/valkey/cluster-mode-enabled-and-disabled) | `standalone` with the primary endpoint |
+| Google Cloud [Memorystore for Valkey with cluster mode disabled](https://docs.cloud.google.com/memorystore/docs/valkey/cluster-mode-enabled-and-disabled) | `standalone` with the primary endpoint |
 | Google Cloud [Memorystore for Redis Cluster](https://docs.cloud.google.com/memorystore/docs/cluster/general-best-practices) or [Valkey with cluster mode enabled](https://docs.cloud.google.com/memorystore/docs/valkey/cluster-mode-enabled-and-disabled) | `cluster` with the discovery endpoint |
 | [Azure Managed Redis](https://learn.microsoft.com/azure/redis/choose-clustering-policy) | OSS clustering uses `cluster`, Enterprise uses `proxy`, Non-clustered uses `standalone`. Start on port 10000. |
 | [AWS ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/wwe-troubleshooting.html) | `cluster` for Serverless or the configuration endpoint with cluster mode enabled. Use `standalone` for the cluster-mode-disabled primary. |
 | [Amazon MemoryDB](https://docs.aws.amazon.com/memorydb/latest/devguide/nodes-connecting.html) | `cluster` with the cluster endpoint |
 
 - **Network and TLS.** Use `rediss://` for TLS. The default trust store is the system's. Set `ca_cert_path` to a PEM CA bundle for a private CA, such as a [Memorystore instance CA](https://docs.cloud.google.com/memorystore/docs/valkey/manage-in-transit-encryption). In cluster mode the Router needs network access to every discovered node and a certificate valid for each advertised hostname or IP. Use database 0.
-- **Authentication.** The URL is read at startup. Passwords and access keys work where enabled. There is no automatic renewal of cloud IAM or Microsoft Entra tokens. Restart the Router after rotating credentials or CA files.
+- **Authentication.** The URL and CA bundle are read at startup. Restart the Router when rotating a static password, access key or CA file. Use `redis.auth` below for automatic token management.
 - **Permissions.** Allow access to `<prefix>:*`, connection setup, `PING`, `EVALSHA`, `TIME`, `HGET`, `HSET`, `HDEL`, `HINCRBY`, `DEL`, `ZADD`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE` and `PEXPIRE`. Standalone mode loads missing scripts with `SCRIPT LOAD`. Cluster and proxy modes use `EVAL` on the owning shard after a cache miss. Cluster mode also needs `CLUSTER SLOTS` and `ASKING`.
 - **Capacity.** Reserve enough space and use `noeviction` where available. Eviction or failover can lose active counters. [ElastiCache Serverless](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/RedisConfiguration.html) has a fixed `volatile-lru` policy. Use a node-based cache with `noeviction` if early eviction is unacceptable.
 
 The connection opens on first use. `timeout_ms` defaults to 500 and includes connection setup and cluster discovery. A storage error or timeout returns HTTP 503 with `RATE_LIMIT_UNAVAILABLE` for protected operations. A timed-out write may have reached the server. Unprotected operations need no Redis access.
+
+#### Cloud authentication
+
+Use a verified `rediss://` endpoint with **no username or password in the URL**. Under `plugins.rate_limit.config.redis`, add one of the following `auth` blocks alongside `url_env`, `prefix` and `mode`. Build with the matching Cargo feature. The initial request may need to contact an identity service, so allow time for it in `timeout_ms`, for example `5000`. Keep tokens and private keys out of Router YAML.
+
+**AWS IAM** (`aws-iam`)
+
+```yaml
+auth:
+  provider: aws_iam
+  service: elasticache_serverless
+  resource: catalog-prod
+  region: eu-west-1
+  username: limiter
+```
+
+Set `service` to `elasticache`, `elasticache_serverless` or `memorydb`. Use the lowercase replication group ID, serverless cache name or MemoryDB cluster name as `resource`. Put the DNS endpoint in the URL. Create an IAM-enabled Redis user and grant the workload [`elasticache:Connect`](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/auth-iam.html) or [`memorydb:Connect`](https://docs.aws.amazon.com/memorydb/latest/devguide/auth-iam.html) on both the resource and user. ElastiCache requires identical user ID and username.
+
+The AWS SDK resolves credentials from its default chain, including workload roles. The Router signs a 15-minute SigV4 token locally and renews it after 12 minutes or sooner if the AWS session expires earlier. It sends fresh credentials to open connections.
+
+**Microsoft Entra** (`azure-entra`)
+
+```yaml
+auth:
+  provider: azure_entra
+  object_id: 00000000-0000-0000-0000-000000000001
+  credential: managed_identity
+```
+
+Grant the identity [data access to Azure Managed Redis](https://learn.microsoft.com/azure/redis/entra-for-authentication). Use its **principal object ID** for the Redis username. The Azure client ID selects the identity separately. The SDK requests `https://redis.azure.com/.default`. The Router renews the token and sends `AUTH` on live connections before expiry.
+
+| `credential` | Environment |
+| --- | --- |
+| `managed_identity` (default) | System-assigned by default. Set `AZURE_CLIENT_ID` for a user-assigned managed identity. |
+| `workload_identity` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE` |
+| `client_secret` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` |
+
+**Google Cloud IAM** (`gcp-iam`)
+
+```yaml
+auth:
+  provider: gcp_iam
+```
+
+Enable IAM authentication and in-transit encryption. Grant the workload `roles/redis.dbConnectionUser` for [Memorystore for Redis Cluster](https://docs.cloud.google.com/memorystore/docs/cluster/manage-iam-auth) or `roles/memorystore.dbConnectionUser` for [Memorystore for Valkey](https://docs.cloud.google.com/memorystore/docs/valkey/manage-iam-auth). Configure `ca_cert_path` for the instance CA where needed.
+
+The Router uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) with the `cloud-platform` scope. Prefer an attached service account. The Redis username defaults to `default`. Optionally set `auth.username` to the principal's email. The Google SDK refreshes tokens for new connections, including discovered shards and reconnects. Existing connections stay authenticated after token expiry.
 
 ## What counts as a call?
 
@@ -178,7 +236,7 @@ The connection opens on first use. `timeout_ms` defaults to 500 and includes con
 ```toml
 [dependencies]
 hive-router = "=0.4.0"
-hive-ratelimit-plugin = { version = "0.1.2", features = ["redis"] }
+hive-ratelimit-plugin = { version = "0.1.3", features = ["redis"] }
 ```
 
 ```rust
@@ -192,6 +250,6 @@ Pass the registry to your Router entry point. See the [complete binary](https://
 
 ## Development
 
-From a checkout, run `./scripts/test` for Rust and local HTTP tests without Docker. Run `./scripts/test cluster` for the TLS cluster and proxy tests. Run `./scripts/test full` for linting, docs, both feature configurations, a release build, standalone and clustered Redis integration and the crates.io dry run. Cluster tests use Docker and OpenSSL.
+From a checkout, run `./scripts/test` for Rust and local HTTP tests without Docker. Run `./scripts/test cluster` for the TLS cluster, proxy and cloud authentication tests. Run `./scripts/test full` for feature isolation, linting, docs, Rust tests, a release build, Redis integration and the crates.io dry run. Cluster tests use Docker, OpenSSL and local identity fixtures. They need no cloud accounts.
 
 See [CONTRIBUTING.md](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/CONTRIBUTING.md) for individual commands and the release process. Contributions are welcome under the [MIT license](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/LICENSE).

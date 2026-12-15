@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 use redis::{
     Client, ErrorKind, RedisResult, Script, ServerErrorKind, TlsCertificates,
-    aio::{ConnectionLike, ConnectionManager},
+    aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig},
     cluster::ClusterClient,
     cluster_async::ClusterConnection,
 };
@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::OnceCell, time::timeout};
 
 use crate::store::{Charge, Denial, Key};
+
+#[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+mod auth;
 
 const WINDOW: &str = include_str!("window.lua");
 
@@ -23,6 +26,8 @@ pub struct RedisConfig {
     #[serde(default)]
     mode: Mode,
     ca_cert_path: Option<PathBuf>,
+    #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+    auth: Option<auth::Config>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
@@ -37,6 +42,7 @@ enum Mode {
 enum Endpoint {
     Direct {
         client: Box<Client>,
+        settings: ConnectionManagerConfig,
         connection: OnceCell<ConnectionManager>,
         proxy: bool,
     },
@@ -68,6 +74,11 @@ impl Redis {
         if config.mode != Mode::Standalone && config.prefix.contains(['{', '}']) {
             return Err("Cluster and proxy prefixes must not contain Redis hash tags".into());
         }
+        #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+        let provider = config
+            .auth
+            .map(|auth| auth.provider(url, timeout))
+            .transpose()?;
         let certs = if let Some(path) = config.ca_cert_path {
             if !url.starts_with("rediss://") {
                 return Err("Redis ca_cert_path requires a rediss:// URL".into());
@@ -87,6 +98,10 @@ impl Redis {
                 if let Some(certs) = certs {
                     builder = builder.certs(certs);
                 }
+                #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+                if let Some(provider) = provider {
+                    builder = builder.set_credentials_provider(provider);
+                }
                 let client = builder
                     .build()
                     .map_err(|_| "Invalid Redis cluster URL or CA")?;
@@ -101,8 +116,17 @@ impl Redis {
                     None => Client::open(url),
                 }
                 .map_err(|_| "Invalid Redis URL or CA")?;
+                let settings = ConnectionManagerConfig::new()
+                    .set_connection_timeout(Some(timeout))
+                    .set_response_timeout(Some(timeout));
+                #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+                let settings = match provider {
+                    Some(provider) => settings.set_credentials_provider(provider),
+                    None => settings,
+                };
                 Endpoint::Direct {
                     client: Box::new(client),
+                    settings,
                     connection: OnceCell::new(),
                     proxy: config.mode == Mode::Proxy,
                 }
@@ -160,11 +184,12 @@ impl Redis {
         match &self.endpoint {
             Endpoint::Direct {
                 client,
+                settings,
                 connection,
                 proxy,
             } => {
                 let mut conn = connection
-                    .get_or_try_init(|| client.get_connection_manager())
+                    .get_or_try_init(|| client.get_connection_manager_with_config(settings.clone()))
                     .await?
                     .clone();
                 if *proxy {
@@ -223,6 +248,8 @@ mod tests {
             timeout_ms: None,
             url_env: "TEST_REDIS_URL".to_owned(),
             ca_cert_path: None,
+            #[cfg(any(feature = "aws-iam", feature = "azure-entra", feature = "gcp-iam"))]
+            auth: None,
         }
     }
 

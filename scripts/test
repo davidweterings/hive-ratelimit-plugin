@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 
 check() {
   cargo fmt --all -- --check
+  python3 scripts/check-features.py
   # docs.rs has no npm. Ensure a clean docs build never needs the Laboratory build script.
   (
     no_npm=$(mktemp -d)
@@ -14,6 +15,9 @@ check() {
     PATH="$no_npm:$PATH" RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --lib --no-deps
   )
   cargo clippy --locked --all-targets -- -D warnings
+  for feature in redis aws-iam azure-entra gcp-iam; do
+    cargo clippy --locked --all-targets --features "$feature" -- -D warnings
+  done
   cargo clippy --locked --all-targets --all-features -- -D warnings
 }
 
@@ -53,7 +57,7 @@ e2e() {
   fi
   if [[ -z "${ROUTER_BINARY:-}" ]]; then
     if [[ "$profile" == release ]]; then
-      cargo build --release --locked --features redis
+      cargo build --release --locked --features cloud-auth
     else
       cargo build --locked
     fi

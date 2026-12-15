@@ -34,6 +34,7 @@ for file in ca.pem server.pem server.key; do docker cp "$tmp/$file" "$container:
 export REDISCLI_AUTH
 REDISCLI_AUTH=$(openssl rand -hex 24)
 password=$(openssl rand -hex 24)
+renewed=$(openssl rand -hex 24)
 cli() {
   local port=$1
   shift
@@ -55,6 +56,9 @@ for ((p=first; p<=last; p++)); do
   access=(+ping +eval +evalsha +time +zrangebyscore +zremrangebyscore +zadd +hget +hset +hdel +hincrby +del +pexpire)
   if ((p < last)); then access+=('+cluster|slots' +asking); fi
   [[ $(cli "$p" ACL SETUSER limiter on ">$password" '~test-*' "${access[@]}") == OK ]]
+  # Synthetic identities for the local Azure and Google token endpoints.
+  [[ $(cli "$p" ACL SETUSER 00000000-0000-0000-0000-000000000001 on ">$password" ">$renewed" '~test-*' "${access[@]}") == OK ]]
+  [[ $(cli "$p" ACL SETUSER limiter@example.com on ">$password" ">$renewed" '~test-*' "${access[@]}") == OK ]]
 done
 cli "$first" --cluster create "127.0.0.1:$first" "127.0.0.1:$((first+1))" \
   "127.0.0.1:$((first+2))" --cluster-yes
@@ -74,6 +78,7 @@ for mode in cluster proxy; do
   if [[ $mode == proxy ]]; then port=$last; fi
   echo "Testing Redis $mode with TLS and an ACL user"
   TEST_REDIS_URL="rediss://limiter:$password@127.0.0.1:$port" TEST_REDIS_MODE=$mode \
+    TEST_REDIS_RENEWED="$renewed" TEST_REDIS_TLS_FIXTURE="$tmp" \
     node --test --test-name-pattern='^redis$|^Redis ' tests/router.cjs
 done
 # No key should stay on a single primary because of a fixed hash tag.
