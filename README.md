@@ -28,7 +28,7 @@ This independent community plugin supports the five [Hive Gateway directive argu
 
 ## Try it locally
 
-Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. This command builds with Redis support and uses the GraphiQL explorer so installation requires no npm.
+Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. Development and CI use [Hive Router 0.4.0's Rust 1.99.1 toolchain](https://github.com/graphql-hive/router/blob/55f53b5ee489b6fa944260326f67c3bcaea5d96e/rust-toolchain.toml). This command builds with Redis support and uses the GraphiQL explorer so installation requires no npm.
 
 ```sh
 cargo install --locked hive-ratelimit-plugin --features redis,graphiql
@@ -45,7 +45,7 @@ npm ci
 npm start
 ```
 
-In a second terminal, run `hive-router-ratelimit` from the same **examples** directory. It reads `router.config.yaml` and listens on `127.0.0.1:4000`. To use a checkout without installing the crate, run `cargo run --locked --release --features redis` from that directory instead.
+In a second terminal, run `hive-router-ratelimit` from the same **examples** directory. It reads `router.config.yaml` and listens on `127.0.0.1:4000`. If that port is in use, change `http.port` in the YAML and use the new port in the curl command below. To use a checkout without installing the crate, run `cargo run --locked --release --features redis` from that directory instead.
 
 In a third terminal, request the demo's `search` field three times.
 

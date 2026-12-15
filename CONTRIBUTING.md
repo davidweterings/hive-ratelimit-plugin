@@ -6,6 +6,8 @@ Issues and pull requests are welcome. For a behavior change, include a small sch
 
 Use Rustup with the checked-in toolchain, CMake, a native C/C++ toolchain, Node.js 22+ and npm. Run these commands from the repository root. The first build compiles Hive Router and may take several minutes.
 
+Development, tests and release builds use the same Rust toolchain as the pinned Hive Router release. When upgrading Router, check its tagged `rust-toolchain.toml` and update ours to match. The minimum compiler for consumers is declared separately in `Cargo.toml`. CI also checks that minimum with `cargo +1.98.0 check --locked --all-targets --all-features`. If you change the minimum, update the `msrv` job in `.github/workflows/ci.yml` and the installation instructions.
+
 | Command | What it exercises |
 | --- | --- |
 | `./scripts/test` | Rust tests for both feature configurations and a local HTTP run without Docker |
