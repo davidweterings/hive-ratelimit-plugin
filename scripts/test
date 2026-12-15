@@ -35,8 +35,11 @@ prepare_demo() {
 start_redis() {
   if [[ -n "${TEST_REDIS_URL:-}" ]]; then return; fi
   local image
-  source scripts/test-images
-  image=$(test_image "${TEST_REDIS_IMAGE:-}")
+  image=${TEST_REDIS_IMAGE:-redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2}
+  [[ $image =~ ^[[:alnum:]][^[:space:]]*@sha256:[0-9a-f]{64}$ ]] || {
+    echo 'TEST_REDIS_IMAGE must include a SHA-256 digest' >&2
+    exit 1
+  }
   local port
   container_id=$(docker run --rm --detach --publish 127.0.0.1::6379 \
     "$image" redis-server --save '' --appendonly no)

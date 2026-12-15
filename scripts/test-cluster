@@ -3,8 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ROUTER_BINARY:?Run ./scripts/test cluster to build the Router first}"
-source scripts/test-images
-image=$(test_image "${TEST_REDIS_IMAGE:-}")
+image=${TEST_REDIS_IMAGE:-redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2}
+[[ $image =~ ^[[:alnum:]][^[:space:]]*@sha256:[0-9a-f]{64}$ ]] || {
+  echo 'TEST_REDIS_IMAGE must include a SHA-256 digest' >&2
+  exit 1
+}
 tmp=$(mktemp -d)
 container=
 cleanup() {
