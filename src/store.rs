@@ -27,7 +27,7 @@ pub enum Store {
 }
 
 impl Store {
-    pub async fn check(&self, charges: &[Charge<'_>]) -> Result<(), Denial> {
+    pub async fn check(&self, _caller: Key, charges: &[Charge<'_>]) -> Result<(), Denial> {
         if charges.is_empty() {
             return Ok(());
         }
@@ -37,7 +37,7 @@ impl Store {
                 .map_err(|_| Denial::Unavailable)?
                 .check(charges, Instant::now()),
             #[cfg(feature = "redis")]
-            Self::Redis(store) => store.check(charges).await,
+            Self::Redis(store) => store.check(_caller, charges).await,
         }
     }
 }

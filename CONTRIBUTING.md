@@ -15,14 +15,17 @@ Development, tests and release builds use the same Rust toolchain as the pinned 
 | `./scripts/test check` | Formatting, Clippy for the default and all-feature builds, and Rust-only API docs with warnings denied |
 | `./scripts/test e2e` | A real local subgraph and Router with memory storage, including JWT verification and reloads |
 | `./scripts/test redis` | The optimized Redis-enabled binary, including concurrent traffic across two Router processes and a connection failure |
-| `./scripts/test full` | All static checks and Rust tests, the release HTTP suite with both memory and Redis, and a crates.io dry run |
+| `./scripts/test cluster` | The same binary against three TLS primaries and a slot-enforcing endpoint with topology discovery blocked |
+| `./scripts/test full` | All static checks and Rust tests, release HTTP tests for memory and all Redis modes, and a crates.io dry run |
 | `./scripts/package-check` | Archive contents and compilation of the unpacked crate with all features |
 
 For a fast edit loop use `cargo test --locked --lib` or narrow the filter, e.g. `cargo test --locked store::tests`. Run `cargo fmt --all` before committing. After changing the example SDL, run `npm --prefix examples ci` and `npm --prefix examples run compose`. Commit both GraphQL files. Tests reject a stale generated supergraph.
 
-The HTTP suite installs locked demo dependencies, assigns ephemeral loopback ports and runs each Router with its own temporary config. To test an existing build, set `ROUTER_BINARY` to its absolute path. For Redis tests, Docker starts an isolated instance and removes it on exit. To use an existing test Redis or Valkey, set `TEST_REDIS_URL` to its URL. The suite creates a random prefix and only writes expiring test keys. Never point it at production.
+The HTTP suite installs locked demo dependencies, assigns ephemeral loopback ports and runs each Router with its own temporary config. To test an existing build, set `ROUTER_BINARY` to its absolute path. By default, Redis tests use disposable Docker containers. The cluster suite also needs OpenSSL 1.1.1 or later. It generates a temporary CA, checks that an untrusted certificate fails closed, and verifies that the rate limiter writes to all three primaries with restricted privileges. To test Valkey locally, run `TEST_REDIS_IMAGE=valkey/valkey:8.0 ./scripts/test cluster`.
 
-CI runs the same checks on pushes to main and pull requests. It tests the release binary with Redis and Valkey and archives the tested Linux x86-64 build. Download it from the Actions run and check `sha256sum -c SHA256SUMS` before extracting it. Release builds include Redis support, which remains inactive until configured.
+To check a managed service, set `TEST_REDIS_URL` through your secret manager to the URL of an isolated Redis or Valkey test endpoint. Set `TEST_REDIS_MODE` to `standalone`, `cluster` or `proxy` and optionally set `TEST_REDIS_CA_CERT` to a PEM file path. Run `./scripts/test redis`. This path needs no Docker. The test user must have access to `test-*`. The suite creates a random prefix, only writes expiring test keys and simulates an outage using a separate, unreachable loopback port. Never point it at production.
+
+CI runs the same checks on pushes to main and pull requests. It tests the release binary with Redis and Valkey in all three modes and archives the tested Linux x86-64 build. Download it from the Actions run and check `sha256sum -c SHA256SUMS` before extracting it. Release builds include Redis support, which remains inactive until configured.
 
 Hive Router uses npm at build time for its default Hive Laboratory explorer. The `graphiql` feature forwards Router's GraphiQL option so environments such as docs.rs can build with Rust tooling alone. The docs check runs with npm deliberately unavailable. Keep it ahead of the other all-feature builds so a clean runner exercises dependency build scripts.
 

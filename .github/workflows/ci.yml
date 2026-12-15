@@ -92,6 +92,12 @@ jobs:
         env:
           ROUTER_BINARY: target/release/hive-router-ratelimit
           TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
+      - name: Test TLS, ACLs and cluster routing with Redis and Valkey
+        run: |
+          ./scripts/test-cluster
+          TEST_REDIS_IMAGE=valkey/valkey:8.0 ./scripts/test-cluster
+        env:
+          ROUTER_BINARY: target/release/hive-router-ratelimit
       - name: Archive the tested Linux binary
         run: |
           tar -czf hive-router-ratelimit-linux-x86_64.tar.gz LICENSE -C target/release hive-router-ratelimit

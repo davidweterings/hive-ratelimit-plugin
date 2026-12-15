@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Run the HTTP suite against three TLS primaries and a single-endpoint slot checker.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ROUTER_BINARY:?Run ./scripts/test cluster to build the Router first}"
+tmp=$(mktemp -d)
+container=
+cleanup() {
+  if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# Keep the cluster bus private. Use identical loopback ports inside and outside
+# Docker so redirects and CLUSTER SLOTS addresses work on Linux and macOS.
+for ((attempt=0; attempt<5; attempt++)); do
+  first=$((20000 + RANDOM % 20000))
+  last=$((first+3))
+  if container=$(docker run --rm -d -p "127.0.0.1:$first-$last:$first-$last" \
+     --entrypoint sleep "${TEST_REDIS_IMAGE:-redis:8-alpine}" 300); then break; fi
+  container=
+done
+[[ -n "$container" ]] || { echo 'Cannot start a Redis test container' >&2; exit 1; }
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Local Redis test CA' \
+  -addext 'basicConstraints=critical,CA:TRUE' -keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+  -keyout "$tmp/server.key" -out "$tmp/server.csr" 2>/dev/null
+echo 'subjectAltName=IP:127.0.0.1,DNS:localhost' > "$tmp/ext"
+openssl x509 -req -in "$tmp/server.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
+  -CAcreateserial -days 1 -extfile "$tmp/ext" -out "$tmp/server.pem"
+for file in ca.pem server.pem server.key; do docker cp "$tmp/$file" "$container:/tmp/$file"; done
+
+export REDISCLI_AUTH
+REDISCLI_AUTH=$(openssl rand -hex 24)
+password=$(openssl rand -hex 24)
+cli() {
+  local port=$1
+  shift
+  docker exec -e REDISCLI_AUTH "$container" redis-cli --tls --cacert /tmp/ca.pem -p "$port" "$@"
+}
+for ((p=first; p<=last; p++)); do
+  docker exec "$container" redis-server --daemonize yes --logfile "/tmp/node-$p.log" \
+    --port 0 --tls-port "$p" --tls-cert-file /tmp/server.pem --tls-key-file /tmp/server.key \
+    --tls-ca-cert-file /tmp/ca.pem --tls-auth-clients no --tls-cluster yes --tls-replication yes \
+    --requirepass "$REDISCLI_AUTH" --masterauth "$REDISCLI_AUTH" --appendonly no --save '' \
+    --cluster-enabled yes --cluster-config-file "/tmp/nodes-$p.conf" --cluster-announce-ip 127.0.0.1
+  for ((i=0; i<50; i++)); do
+    if [[ $(cli "$p" PING 2>/dev/null) == PONG ]]; then break; fi
+    sleep 0.1
+  done
+  [[ $(cli "$p" PING) == PONG ]] || { docker exec "$container" cat "/tmp/node-$p.log"; exit 1; }
+  # The fourth node rejects cross-slot scripts but permits no topology discovery
+  # for the application user, like a proxy that exposes a normal Redis endpoint.
+  access=(+ping +eval +evalsha +time +zrangebyscore +zremrangebyscore +zadd +hget +hset +hdel +hincrby +del +pexpire)
+  if ((p < last)); then access+=('+cluster|slots' +asking); fi
+  [[ $(cli "$p" ACL SETUSER limiter on ">$password" '~test-*' "${access[@]}") == OK ]]
+done
+cli "$first" --cluster create "127.0.0.1:$first" "127.0.0.1:$((first+1))" \
+  "127.0.0.1:$((first+2))" --cluster-yes
+[[ $(cli "$last" CLUSTER ADDSLOTSRANGE 0 16383) == OK ]]
+for ((p=first; p<=last; p++)); do
+  for ((i=0; i<100; i++)); do
+    if [[ $(cli "$p" CLUSTER INFO) == *cluster_state:ok* ]]; then break; fi
+    sleep 0.1
+  done
+  [[ $(cli "$p" CLUSTER INFO) == *cluster_state:ok* ]] || { cli "$p" CLUSTER INFO; exit 1; }
+done
+
+export TEST_REDIS_CA_CERT="$tmp/ca.pem"
+export TEST_REDIS_PRIVATE_CA=1
+for mode in cluster proxy; do
+  port=$first
+  if [[ $mode == proxy ]]; then port=$last; fi
+  echo "Testing Redis $mode with TLS and an ACL user"
+  TEST_REDIS_URL="rediss://limiter:$password@127.0.0.1:$port" TEST_REDIS_MODE=$mode \
+    node --test --test-name-pattern='^redis$|^Redis ' tests/router.cjs
+done
+# No key should stay on a single primary because of a fixed hash tag.
+for ((p=first; p<=last; p++)); do
+  count=$(cli "$p" DBSIZE)
+  echo "Port $p holds $count keys"
+  [[ $count -gt 0 ]]
+done

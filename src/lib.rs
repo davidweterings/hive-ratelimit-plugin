@@ -14,6 +14,9 @@
 //! directive into the supergraph. A quota violation rejects the entire operation
 //! before planning. Counters are process-local unless the optional `redis`
 //! feature and a shared endpoint are both configured.
+//! Use `redis.mode: cluster` for Redis Cluster discovery or `redis.mode: proxy`
+//! for a slot-enforcing endpoint that handles routing. Both keep all fields
+//! in a caller's operation in the same slot for atomic quota checks.
 //! The optional `graphiql` feature selects Router's GraphiQL explorer in
 //! place of Hive Laboratory, removing the build-time npm requirement.
 //!
@@ -223,7 +226,7 @@ impl RouterPlugin for RateLimitPlugin {
                 return reject(unavailable(), StatusCode::SERVICE_UNAVAILABLE);
             }
         };
-        match self.store.check(&charges).await {
+        match self.store.check(caller, &charges).await {
             Ok(()) => OnGraphqlAnalysisHookResult::Proceed,
             Err(Denial::Exceeded(i)) => {
                 let rule = charges[i].rule;

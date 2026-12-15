@@ -46,7 +46,7 @@ start_redis() {
 
 e2e() {
   local profile=debug
-  if [[ "${1:-}" == redis ]]; then
+  if [[ "${1:-}" == redis || "${1:-}" == cluster ]]; then
     profile=release
   else
     unset TEST_REDIS_URL
@@ -60,8 +60,12 @@ e2e() {
     export ROUTER_BINARY="${CARGO_TARGET_DIR:-target}/$profile/hive-router-ratelimit"
   fi
   prepare_demo
-  if [[ "$profile" == release ]]; then start_redis; fi
-  node --test tests/router.cjs
+  if [[ "${1:-}" == cluster ]]; then
+    ./scripts/test-cluster
+  else
+    if [[ "$profile" == release ]]; then start_redis; fi
+    node --test tests/router.cjs
+  fi
 }
 
 case "${1:-test}" in
@@ -69,7 +73,8 @@ case "${1:-test}" in
   unit) unit ;;
   e2e) e2e ;;
   redis) e2e redis ;;
+  cluster) e2e cluster ;;
   test) unit; e2e ;;
-  full) check; unit; e2e redis; ./scripts/package-check ;;
-  *) echo "Usage: $0 [test|check|unit|e2e|redis|full]" >&2; exit 2 ;;
+  full) check; unit; e2e redis; ./scripts/test-cluster; ./scripts/package-check ;;
+  *) echo "Usage: $0 [test|check|unit|e2e|redis|cluster|full]" >&2; exit 2 ;;
 esac

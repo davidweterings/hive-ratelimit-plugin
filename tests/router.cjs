@@ -14,6 +14,8 @@ const binary = process.env.ROUTER_BINARY ? resolve(process.env.ROUTER_BINARY) : 
 accessSync(binary, constants.X_OK)
 const sdl = readFileSync(resolve(__dirname, '../examples/supergraph.graphql'), 'utf8')
 const prefix = 'test-' + randomUUID()
+const redisMode = process.env.TEST_REDIS_MODE ?? 'standalone'
+const caCert = process.env.TEST_REDIS_CA_CERT
 
 async function listen(server) {
   server.listen(0, '127.0.0.1')
@@ -58,7 +60,9 @@ ${options.capacity ? '      max_events: 1' : ''}
 ${options.redis ? `      redis:
         prefix: ${prefix}
         url_env: TEST_REDIS_URL
-        timeout_ms: 1000` : ''}
+${redisMode === 'standalone' ? '' : '        mode: ' + JSON.stringify(redisMode)}
+${caCert && !options.outage && !options.untrusted ? '        ca_cert_path: ' + JSON.stringify(resolve(caCert)) : ''}
+        timeout_ms: 2000` : ''}
 `
   const reload = text => writeFileSync(resolve(temp, 'supergraph.graphql'), text)
   reload(graph)
@@ -167,6 +171,16 @@ for (const mode of ['memory', 'inline literals', ...(process.env.TEST_REDIS_URL 
       admitted(await send('{viewer{email} a:search b:search}', 'batch'))
       denied(await send('{search}', 'batch'), 'Query.search')
     })
+    if (redis) await t.test('multi-field accounting across callers and routers', async () => {
+      const users = Array.from({ length: 48 }, (_, i) => 'shard-' + i)
+      const query = '{a:product(id:1){id} b:product(id:2){id} search}'
+      await Promise.all(users.map(async user => {
+        admitted(await send(query, user))
+        denied(await other('{search product(id:2){id}}', user), 'Query.product')
+        admitted(await other('{search}', user))
+        denied(await send('{search}', user), 'Query.search')
+      }))
+    })
     await t.test('simultaneous queries with router deduplication enabled', async () => {
       const results = await Promise.all(Array.from({ length: 20 }, (_, i) =>
         (i % 2 ? send : other)('{search}', 'parallel')))
@@ -246,14 +260,17 @@ test('default caller uses verified issuer and subject, then peer IP', async t =>
   denied(await send(query, { 'x-forwarded-for': '192.0.2.2' }), 'Viewer.email')
 })
 
-for (const redis of (process.env.TEST_REDIS_URL ? [false, true] : [false])) {
-  test(redis ? 'Redis outage' : 'memory capacity', async t => {
+const failureCases = [['memory capacity', { capacity: true }]]
+if (process.env.TEST_REDIS_URL) failureCases.push(['Redis outage', { redis: true, outage: true }])
+// Only the disposable cluster has a CA known to be outside the system trust store.
+if (process.env.TEST_REDIS_PRIVATE_CA === '1') failureCases.push(['Redis untrusted certificate', { redis: true, untrusted: true }])
+for (const [name, options] of failureCases) {
+  test(name, async t => {
     const server = subgraph()
     const port = await listen(server)
     t.after(() => server.close())
-    const { send } = await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port),
-      { redis, outage: redis, capacity: !redis })
-    if (!redis) admitted(await send('{search}', 'first'))
+    const { send } = await start(t, sdl.replace('127.0.0.1:4101', '127.0.0.1:' + port), options)
+    if (options.capacity) admitted(await send('{search}', 'first'))
     const res = await send('{search}', 'second')
     assert.equal(res.status, 503)
     assert.equal(res.errors[0].extensions.code, 'RATE_LIMIT_UNAVAILABLE')

@@ -22,7 +22,7 @@ type Mutation {
 }
 ```
 
-Here, a caller gets 30 searches per minute, 10 product lookups per minute **per ID**, and 100 submitted items per hour. All limits use sliding windows. Run one Router with in-memory counters or share quotas across replicas with Redis or Valkey.
+Here, a caller gets 30 searches per minute, 10 product lookups per minute **per ID**, and 100 submitted items per hour. All limits use sliding windows. Run one Router with in-memory counters or share quotas across replicas with standalone or clustered Redis or Valkey.
 
 This independent community plugin supports the five [Hive Gateway directive arguments](https://the-guild.dev/graphql/hive/docs/gateway/other-features/security/rate-limiting). It targets **Hive Router 0.4.0**. Router [compiles Rust plugins into its binary](https://the-guild.dev/graphql/hive/docs/router/customizations/plugin-system/usage), so you need the included binary or your own custom build. The stock Router image cannot load the plugin from YAML alone.
 
@@ -120,7 +120,7 @@ plugins:
 
 ### 3. Share counters across replicas (optional)
 
-Enable the `redis` Cargo feature. Set `RATE_LIMIT_REDIS_URL` in the Router environment and replace the memory configuration with the following.
+Enable the `redis` Cargo feature. Set `RATE_LIMIT_REDIS_URL` in the Router environment to the write or discovery URL, for example `rediss://user:password@cache.example.com:6379`. Percent-encode credentials. Replace the memory configuration with the following and choose the mode for your endpoint.
 
 ```yaml
 plugins:
@@ -131,12 +131,39 @@ plugins:
       redis:
         url_env: RATE_LIMIT_REDIS_URL
         prefix: catalog-production
-        timeout_ms: 500
+        mode: cluster
+        timeout_ms: 2000
+        # ca_cert_path: /etc/redis/server-ca.pem
 ```
 
-Use a unique prefix per graph and environment, identical across replicas. Use a standalone Redis or Valkey endpoint with Lua scripting, sufficient memory and a no-eviction policy. Redis Cluster sharding is unsupported. The plugin uses server time, millisecond-resolution counters, expiring keys and SHA-256 digests of caller and field identity. `max_events` applies only to memory storage.
+| `redis.mode` | Use when | What the Router does |
+| --- | --- | --- |
+| `standalone` (default) | One writable endpoint without slot restrictions | Connects directly and preserves the 0.1.1 key format. |
+| `cluster` | The service exposes the Redis Cluster API | Discovers primaries from a seed URL, routes by slot and follows redirects. |
+| `proxy` | The service routes requests behind one endpoint and enforces slot restrictions | Uses the same tagged keys as cluster mode without requesting topology. |
 
-The connection opens on first use. A storage error or timeout returns HTTP 503 with `RATE_LIMIT_UNAVAILABLE` for protected operations. A timed-out write may have reached the server. Unprotected operations need no Redis access.
+**No separate Lua installation is needed.** The Router sends an [embedded script](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/src/window.lua) to Redis or Valkey. It uses server time to expire old charges, checks every bucket and charges the whole operation only if it fits. In cluster and proxy modes the keys use a [hash tag](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags) derived from the caller and prefix. This keeps one caller's fields and arguments in one slot for atomic checks while distributing callers across shards. A shared anonymous identity can concentrate traffic on one shard.
+
+Use the same unique `prefix` per graph and environment across all replicas. Omit braces in cluster and proxy prefixes. Switching between untagged and tagged modes starts fresh counters. Coordinate the switch across replicas to avoid splitting quotas. `max_events` applies only to memory storage.
+
+#### Managed Redis and Valkey
+
+These settings follow the providers' documented protocols. CI tests real Redis and Valkey clusters with TLS and restricted users. It simulates a slot-enforcing proxy by blocking discovery on a single node. The hosted services have not been tested directly.
+
+| Service | Mode and endpoint |
+| --- | --- |
+| Google Cloud [Memorystore for Redis](https://docs.cloud.google.com/memorystore/docs/redis/supported-commands) or [Valkey with cluster mode disabled](https://docs.cloud.google.com/memorystore/docs/valkey/cluster-mode-enabled-and-disabled) | `standalone` with the primary endpoint |
+| Google Cloud [Memorystore for Redis Cluster](https://docs.cloud.google.com/memorystore/docs/cluster/general-best-practices) or [Valkey with cluster mode enabled](https://docs.cloud.google.com/memorystore/docs/valkey/cluster-mode-enabled-and-disabled) | `cluster` with the discovery endpoint |
+| [Azure Managed Redis](https://learn.microsoft.com/azure/redis/choose-clustering-policy) | OSS clustering uses `cluster`, Enterprise uses `proxy`, Non-clustered uses `standalone`. Start on port 10000. |
+| [AWS ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/wwe-troubleshooting.html) | `cluster` for Serverless or the configuration endpoint with cluster mode enabled. Use `standalone` for the cluster-mode-disabled primary. |
+| [Amazon MemoryDB](https://docs.aws.amazon.com/memorydb/latest/devguide/nodes-connecting.html) | `cluster` with the cluster endpoint |
+
+- **Network and TLS.** Use `rediss://` for TLS. The default trust store is the system's. Set `ca_cert_path` to a PEM CA bundle for a private CA, such as a [Memorystore instance CA](https://docs.cloud.google.com/memorystore/docs/valkey/manage-in-transit-encryption). In cluster mode the Router needs network access to every discovered node and a certificate valid for each advertised hostname or IP. Use database 0.
+- **Authentication.** The URL is read at startup. Passwords and access keys work where enabled. There is no automatic renewal of cloud IAM or Microsoft Entra tokens. Restart the Router after rotating credentials or CA files.
+- **Permissions.** Allow access to `<prefix>:*`, connection setup, `PING`, `EVALSHA`, `TIME`, `HGET`, `HSET`, `HDEL`, `HINCRBY`, `DEL`, `ZADD`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE` and `PEXPIRE`. Standalone mode loads missing scripts with `SCRIPT LOAD`. Cluster and proxy modes use `EVAL` on the owning shard after a cache miss. Cluster mode also needs `CLUSTER SLOTS` and `ASKING`.
+- **Capacity.** Reserve enough space and use `noeviction` where available. Eviction or failover can lose active counters. [ElastiCache Serverless](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/RedisConfiguration.html) has a fixed `volatile-lru` policy. Use a node-based cache with `noeviction` if early eviction is unacceptable.
+
+The connection opens on first use. `timeout_ms` defaults to 500 and includes connection setup and cluster discovery. A storage error or timeout returns HTTP 503 with `RATE_LIMIT_UNAVAILABLE` for protected operations. A timed-out write may have reached the server. Unprotected operations need no Redis access.
 
 ## What counts as a call?
 
@@ -151,7 +178,7 @@ The connection opens on first use. A storage error or timeout returns HTTP 503 w
 ```toml
 [dependencies]
 hive-router = "=0.4.0"
-hive-ratelimit-plugin = { version = "0.1.1", features = ["redis"] }
+hive-ratelimit-plugin = { version = "0.1.2", features = ["redis"] }
 ```
 
 ```rust
@@ -165,6 +192,6 @@ Pass the registry to your Router entry point. See the [complete binary](https://
 
 ## Development
 
-From a checkout, run `./scripts/test` for Rust and local HTTP tests, or `./scripts/test full` for linting, docs, both feature configurations, a release build, Redis integration and the crates.io dry run. The full suite uses Docker unless you set `TEST_REDIS_URL`.
+From a checkout, run `./scripts/test` for Rust and local HTTP tests without Docker. Run `./scripts/test cluster` for the TLS cluster and proxy tests. Run `./scripts/test full` for linting, docs, both feature configurations, a release build, standalone and clustered Redis integration and the crates.io dry run. Cluster tests use Docker and OpenSSL.
 
 See [CONTRIBUTING.md](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/CONTRIBUTING.md) for individual commands and the release process. Contributions are welcome under the [MIT license](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/LICENSE).

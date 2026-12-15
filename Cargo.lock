@@ -1075,6 +1075,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc16"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "338089f42c427b86394a5ee60ff321da23a5c89c9d89514c829687b26359fcff"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2283,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "hive-ratelimit-plugin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hive-router",
  "humantime",
@@ -5517,11 +5523,14 @@ dependencies = [
  "bytes",
  "cfg-if",
  "combine",
+ "crc16",
  "futures-channel",
  "futures-util",
  "itoa",
+ "log",
  "percent-encoding",
  "pin-project-lite",
+ "rand 0.10.4",
  "rustls",
  "rustls-native-certs",
  "ryu",
