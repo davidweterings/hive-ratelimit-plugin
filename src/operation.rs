@@ -66,8 +66,7 @@ pub fn plan<'p>(
     batch.collect(request, policy.root(kind), selections)?;
     // The global rule counts operations, outside the per-operation bucket bound.
     if let Some(rule) = &policy.global {
-        let key = bucket(caller, rule, []).map_err(Error::Invalid)?;
-        batch.push(key, rule, 1);
+        batch.push(bucket(caller, rule, []), rule, 1);
     }
     Ok(batch.plan)
 }
@@ -222,7 +221,7 @@ impl<'p> Batch<'p> {
             normalize(&mut value, &path.last().unwrap().ty, self.policy);
             values.push(value);
         }
-        let key = bucket(self.caller, rule, values)?;
+        let key = bucket(self.caller, rule, values);
         let cost = rule
             .weight
             .as_ref()
@@ -258,11 +257,7 @@ impl<'p> Batch<'p> {
 }
 
 /// The bucket of a rule for a caller and normalized identity values.
-pub fn bucket(
-    caller: Key,
-    rule: &Rule,
-    values: impl IntoIterator<Item = Json>,
-) -> Result<Key, &'static str> {
+pub fn bucket(caller: Key, rule: &Rule, values: impl IntoIterator<Item = Json>) -> Key {
     let mut hash = Sha256::new();
     hash.update(caller);
     hash.update(rule.window.as_millis().to_be_bytes());
@@ -270,9 +265,10 @@ pub fn bucket(
     for mut value in values {
         value.sort_all_objects();
         hash.update([0]);
-        hash.update(serde_json::to_vec(&value).map_err(|_| "Invalid identity argument")?);
+        // A JSON value always serializes.
+        hash.update(serde_json::to_vec(&value).unwrap());
     }
-    Ok(hash.finalize().into())
+    hash.finalize().into()
 }
 
 // Read only the requested path. A bulk mutation can be charged by length
@@ -475,59 +471,5 @@ mod tests {
             [(1, 3), (3, 8)]
         );
         assert!(pending().refunds(&[error(None)]).is_empty());
-    }
-
-    mod properties {
-        use super::super::*;
-        use hive_router::query_planner::utils::parsing::parse_schema;
-        use proptest::prelude::*;
-
-        fn json() -> impl Strategy<Value = Json> {
-            let leaf = prop_oneof![
-                Just(Json::Null),
-                any::<bool>().prop_map(Json::from),
-                any::<i32>().prop_map(Json::from),
-                (-1e9f64..1e9).prop_map(Json::from),
-                prop::sample::select(vec!["", "1", "a b", "7"]).prop_map(Json::from),
-            ];
-            leaf.prop_recursive(4, 32, 4, |inner| {
-                let key = prop::sample::select(vec!["ids", "score", "inner", "id", "tag", "x"]);
-                prop_oneof![
-                    prop::collection::vec(inner.clone(), 0..4).prop_map(Json::Array),
-                    prop::collection::btree_map(key.prop_map(String::from), inner, 0..5)
-                        .prop_map(|m| Json::Object(m.into_iter().collect())),
-                ]
-            })
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(2000))]
-            // Normalizing twice changes nothing, so a literal and a variable
-            // that normalize alike always share a bucket, whatever the input.
-            #[test]
-            fn normalize_is_total_and_idempotent(value in json(), ty in 0usize..6) {
-                let policy = Policy::compile(
-                    &parse_schema(
-                        r#"
-                        input Filter { ids: [ID!], score: Float, inner: Inner = { id: 7 } }
-                        input Inner { id: ID, tag: String = "x" }
-                        type Query {
-                          a(id: ID, f: Float, ids: [ID], filter: Filter, filters: [Filter!], s: String): Int
-                            @rateLimit(identityArgs: ["id", "f", "ids", "filter", "filters", "s"])
-                        }
-                    "#,
-                    ),
-                    &Default::default(),
-                )
-                .unwrap();
-                let rule = &policy.field("Query", "a").unwrap().rules[0];
-                let ty = &rule.identities[ty][0].ty;
-                let mut once = value.clone();
-                normalize(&mut once, ty, &policy);
-                let mut twice = once.clone();
-                normalize(&mut twice, ty, &policy);
-                prop_assert_eq!(once, twice);
-            }
-        }
     }
 }

@@ -20,9 +20,6 @@ pub fn resolve<'a>(
 ) -> IpAddr {
     let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(ip));
     let mut client = peer.to_canonical();
-    if !is_trusted(&client) {
-        return client;
-    }
     let mut hops = forwarded.rev().flat_map(|line| {
         line.map_or_else(|| vec![None], |line| line.rsplit(',').map(parse).collect())
     });
@@ -48,8 +45,8 @@ fn parse(hop: &str) -> Option<IpAddr> {
 pub fn bucket(ip: IpAddr, ipv6_prefix: u8) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => Ipv6Net::new(v6, ipv6_prefix)
-            .map_or_else(|_| v6.to_string(), |net| net.trunc().to_string()),
+        // ipv6_prefix is validated at startup.
+        IpAddr::V6(v6) => Ipv6Net::new(v6, ipv6_prefix).unwrap().trunc().to_string(),
     }
 }
 

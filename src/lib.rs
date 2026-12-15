@@ -76,7 +76,7 @@ use hive_router::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use metrics::{Metrics, Outcome};
+use metrics::Metrics;
 use schema::{Policy, RuleConfig, Settings};
 use store::{Denial, Key, Memory, Receipt, Store};
 
@@ -194,7 +194,8 @@ impl RouterPlugin for RateLimitPlugin {
             global: config.global,
         };
         settings.validate()?;
-        let metrics = Arc::new(Metrics::global());
+        let meter = hive_router::opentelemetry::global::meter_with_scope(metrics::scope());
+        let metrics = Arc::new(Metrics::new(&meter));
         let memory = || Memory::new(max_buckets, max_caller_buckets);
         #[cfg(not(feature = "redis"))]
         let store = Store::Memory(memory());
@@ -233,7 +234,6 @@ impl RouterPlugin for RateLimitPlugin {
             .dedupe
             .enabled;
         let store = Arc::new(store);
-        let meter = hive_router::opentelemetry::global::meter_with_scope(metrics::scope());
         let gauges = Metrics::observe(&meter, Arc::downgrade(&store));
         payload.initialize_plugin(Self {
             dedupe_enabled,
@@ -344,14 +344,14 @@ impl RouterPlugin for RateLimitPlugin {
             return OnGraphqlAnalysisHookResult::Proceed;
         }
         if self.bypassed(payload) {
-            self.metrics.decision(Outcome::Bypassed, None);
+            self.metrics.decision("bypassed", None);
             return OnGraphqlAnalysisHookResult::Proceed;
         }
         let caller = self.caller(payload);
         let plan = match operation::plan(&policy, payload, caller, self.max_operation_buckets) {
             Ok(plan) => plan,
             Err(operation::Error::TooManyBuckets) => {
-                self.metrics.decision(Outcome::TooManyBuckets, None);
+                self.metrics.decision("too_many_buckets", None);
                 return reject(
                     GraphQLError::from_message_and_code(
                         "Operation uses too many distinct rate limits",
@@ -362,7 +362,7 @@ impl RouterPlugin for RateLimitPlugin {
             }
             Err(operation::Error::Invalid(reason)) => {
                 hive_router::tracing::error!(reason, "Rate limit analysis failed");
-                self.metrics.decision(Outcome::Unavailable, None);
+                self.metrics.decision("unavailable", None);
                 return reject(unavailable(), StatusCode::SERVICE_UNAVAILABLE);
             }
         };
@@ -372,13 +372,12 @@ impl RouterPlugin for RateLimitPlugin {
         }
         let result = self.store.check(caller, &plan.charges).await;
         let (outcome, field) = match &result {
-            Ok(_) => (Outcome::Admitted, None),
-            Err(Denial::Exceeded(i)) => (
-                Outcome::Limited,
-                Some(plan.charges[*i].rule.coordinate.as_str()),
-            ),
-            Err(Denial::CallerBuckets) => (Outcome::CallerBuckets, None),
-            Err(Denial::Unavailable) => (Outcome::Unavailable, None),
+            Ok(_) => ("admitted", None),
+            Err(Denial::Exceeded(i)) => {
+                ("limited", Some(plan.charges[*i].rule.coordinate.as_str()))
+            }
+            Err(Denial::CallerBuckets) => ("caller_buckets", None),
+            Err(Denial::Unavailable) => ("unavailable", None),
         };
         self.metrics.decision(outcome, field);
         match result {
@@ -430,7 +429,9 @@ impl RouterPlugin for RateLimitPlugin {
         payload.on_end(move |end| {
             let refunds = pending.refunds(&end.errors);
             if receipt != Receipt::Uncharged {
-                metrics.refunded(refunds.iter().map(|r| r.cost).sum());
+                metrics
+                    .refunds
+                    .add(refunds.iter().map(|r| r.cost).sum(), &[]);
             }
             store.refund(caller, refunds, receipt);
             end.proceed()

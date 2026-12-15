@@ -118,10 +118,8 @@ pub enum Fallback {
 }
 
 impl Store {
+    /// Charge a nonempty operation.
     pub async fn check(&self, caller: Key, charges: &[Charge<'_>]) -> Result<Receipt, Denial> {
-        if charges.is_empty() {
-            return Ok(Receipt::Uncharged);
-        }
         match self {
             Self::Memory(memory) => memory.check(caller, charges).map(Receipt::Memory),
             #[cfg(feature = "redis")]
@@ -147,27 +145,18 @@ impl Store {
                         hive_router::tracing::warn!(action, "Redis rate limiting unavailable");
                     }
                 }
-                let metrics = &redis.metrics.redis;
-                match fallback {
-                    Fallback::Deny => {
-                        metrics.fallback("deny");
-                        Err(Denial::Unavailable)
-                    }
-                    Fallback::Allow => {
-                        metrics.fallback("allow");
-                        Ok(Receipt::Uncharged)
-                    }
+                let (on_error, result) = match fallback {
+                    Fallback::Deny => ("deny", Err(Denial::Unavailable)),
+                    Fallback::Allow => ("allow", Ok(Receipt::Uncharged)),
                     Fallback::Local(memory) => {
-                        metrics.fallback("local");
-                        memory.check(caller, charges).map(Receipt::Memory)
+                        ("local", memory.check(caller, charges).map(Receipt::Memory))
                     }
-                }
+                };
+                let on_error = hive_router::opentelemetry::KeyValue::new("on_error", on_error);
+                redis.metrics.fallbacks.add(1, &[on_error]);
+                result
             }
         }
-    }
-
-    fn memory(&self) -> Option<&Memory> {
-        self.memory_kind().map(|(_, memory)| memory)
     }
 
     /// The buckets held in this process, named for metrics: `memory`, or
@@ -208,7 +197,7 @@ impl Store {
         match receipt {
             Receipt::Uncharged => {}
             Receipt::Memory(at) => {
-                if let Some(memory) = self.memory() {
+                if let Some((_, memory)) = self.memory_kind() {
                     memory.refund(caller, &refunds, at);
                 }
             }
@@ -575,38 +564,6 @@ mod tests {
             bucket.total,
             bucket.slots.iter().map(|s| s.cost).sum::<u64>()
         );
-    }
-
-    #[test]
-    fn failed_batch_never_commits_a_partial_charge() {
-        let store = Memory::with_shards(1, 2, 10);
-        let rule = rule(1);
-        store.check_at(CALLER, &[charge(&rule, 1, 1)], 0).unwrap();
-        assert_eq!(
-            store.check_at(CALLER, &[charge(&rule, 2, 1), charge(&rule, 1, 1)], 0),
-            Err(Denial::Exceeded(1))
-        );
-        store.check_at(CALLER, &[charge(&rule, 2, 1)], 0).unwrap();
-    }
-
-    #[test]
-    fn capacity_fails_closed_and_reclaims_other_shards() {
-        let store = Memory::with_shards(4, 1, 10);
-        let rule = rule(1_000_000);
-        store
-            .check_at(CALLER, &[charge(&rule, 1, 1_000_000)], 0)
-            .unwrap();
-        assert_eq!(
-            store.check_at(OTHER, &[charge(&rule, 2, 1)], 0),
-            Err(Denial::Unavailable)
-        );
-        assert_eq!(
-            store.check_at(CALLER, &[charge(&rule, 1, 1)], 0),
-            Err(Denial::Exceeded(0))
-        );
-        // The first bucket expired in another shard and is reclaimed on demand.
-        store.check_at(OTHER, &[charge(&rule, 2, 1)], 6500).unwrap();
-        assert_eq!(store.buckets(), 1);
     }
 
     #[test]

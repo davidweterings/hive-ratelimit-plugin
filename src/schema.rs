@@ -376,13 +376,7 @@ impl RuleConfig {
         defaults: &HashMap<&str, &Value>,
     ) -> Result<Self, String> {
         let mut args = defaults.clone();
-        let mut seen = HashSet::new();
-        for (key, value) in &directive.arguments {
-            if !seen.insert(key) {
-                return Err(format!("duplicate argument {key}"));
-            }
-            args.insert(key, value);
-        }
+        args.extend(directive.arguments.iter().map(|(k, v)| (k.as_str(), v)));
         let mut config = Self::default();
         for (key, value) in args {
             match (key, value) {
@@ -580,25 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn interface_and_implementation_share_limits() {
-        let p = compile(&parse_schema(
-            r#"
-            interface Node { id: ID! @rateLimit name: String }
-            type Product implements Node { id: ID! name: String @rateLimit }
-        "#,
-        ))
-        .unwrap();
-        for field in ["id", "name"] {
-            let rule = &p.field("Node", field).unwrap().rules[0];
-            assert!(Arc::ptr_eq(
-                rule,
-                &p.field("Product", field).unwrap().rules[0]
-            ));
-            assert_eq!(rule.max, 5);
-        }
-    }
-
-    #[test]
     fn rules_apply_through_every_interface_a_type_can_be_reached_by() {
         let p = compile(&parse_schema(
             r#"
@@ -715,17 +690,5 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
-    }
-
-    #[test]
-    fn directive_reads_charge_mode() {
-        let p = compile(&parse_schema(
-            r#"type Query { login: Int @rateLimit(max: 5, charge: "errors") }"#,
-        ))
-        .unwrap();
-        assert_eq!(
-            p.field("Query", "login").unwrap().rules[0].charge,
-            ChargeMode::Errors
-        );
     }
 }

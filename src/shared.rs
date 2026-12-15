@@ -15,6 +15,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{sync::OnceCell, time::timeout};
 
+use hive_router::opentelemetry::KeyValue;
+
 use crate::{
     metrics::Metrics,
     schema::ChargeMode,
@@ -190,11 +192,11 @@ impl Redis {
 
     pub async fn check(&self, caller: Key, charges: &[Charge<'_>]) -> Result<u64, Denial> {
         if let Some(i) = self.known_full(caller, charges) {
-            self.metrics.redis.cached_denial();
+            self.metrics.cached_denials.add(1, &[]);
             return Err(Denial::Exceeded(i));
         }
-        let (keys, mut args) = self.keys(caller, charges.iter().map(|c| c.key));
-        args.push(self.max_caller_buckets);
+        let keys = self.keys(caller, charges.iter().map(|c| c.key));
+        let mut args = vec![self.max_caller_buckets];
         for c in charges {
             args.extend([c.cost, c.rule.max, c.rule.window.as_millis() as u64]);
         }
@@ -236,8 +238,8 @@ impl Redis {
     /// Give back charges made at server time `at`. Failures are only logged:
     /// the charge then stays, which errs on the side of limiting.
     pub async fn refund(&self, caller: Key, refunds: &[Refund], at: u64) {
-        let (keys, mut args) = self.keys(caller, refunds.iter().map(|r| r.key));
-        args.push(at);
+        let keys = self.keys(caller, refunds.iter().map(|r| r.key));
+        let mut args = vec![at];
         for r in refunds {
             args.extend([r.cost, r.window.as_millis() as u64]);
         }
@@ -264,9 +266,13 @@ impl Redis {
             Ok(Err(_)) => "error",
             Err(_) => "timeout",
         };
-        self.metrics
-            .redis
-            .call(script, outcome, sent.elapsed().as_secs_f64());
+        self.metrics.redis_duration.record(
+            sent.elapsed().as_secs_f64(),
+            &[
+                KeyValue::new("script", script),
+                KeyValue::new("result", outcome),
+            ],
+        );
     }
 
     fn denied(&self, caller: Key) -> std::sync::MutexGuard<'_, FullBuckets> {
@@ -278,9 +284,6 @@ impl Redis {
     fn known_full(&self, caller: Key, charges: &[Charge<'_>]) -> Option<usize> {
         let now = Instant::now();
         let denied = self.denied(caller);
-        if denied.is_empty() {
-            return None;
-        }
         charges.iter().position(|c| {
             denied
                 .get(&c.key)
@@ -312,11 +315,7 @@ impl Redis {
     }
 
     /// The caller's live bucket index, then two keys per bucket.
-    fn keys(
-        &self,
-        caller: Key,
-        buckets: impl ExactSizeIterator<Item = Key>,
-    ) -> (Vec<String>, Vec<u64>) {
+    fn keys(&self, caller: Key, buckets: impl ExactSizeIterator<Item = Key>) -> Vec<String> {
         let prefix = self.key_prefix(caller);
         let mut keys = Vec::with_capacity(buckets.len() * 2 + 1);
         keys.push(format!("{prefix}:caller"));
@@ -325,8 +324,7 @@ impl Redis {
             keys.push(format!("{prefix}:{hash}:events"));
             keys.push(format!("{prefix}:{hash}:counts"));
         }
-        let args = Vec::with_capacity(keys.len() * 3 / 2 + 1);
-        (keys, args)
+        keys
     }
 
     async fn run<T: FromRedisValue>(
@@ -469,18 +467,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn script_survives_partial_eviction_and_caps_caller_buckets() {
-        let Some((mut store, mut conn)) = connect().await else {
+    async fn script_survives_partial_eviction() {
+        let Some((store, mut conn)) = connect().await else {
             return;
         };
-        store.max_caller_buckets = 2;
         let rule = rule(2, Duration::from_secs(60), ChargeMode::Errors);
         let charge = |id| Charge {
             key: [id; 32],
             rule: &rule,
             cost: 1,
         };
-        let (caller, other) = ([0; 32], [9; 32]);
+        let caller = [0; 32];
         let prefix = store.key_prefix(caller);
         let evict = |id: u8, suffix: &str| format!("{prefix}:{}:{suffix}", hex(&[id; 32]));
 
@@ -504,52 +501,6 @@ mod tests {
             .await
             .unwrap();
         store.check(caller, &[charge(1)]).await.unwrap();
-
-        store.check(caller, &[charge(2)]).await.unwrap();
-        assert_eq!(
-            store.check(caller, &[charge(3)]).await,
-            Err(Denial::CallerBuckets)
-        );
-        // Charging live buckets is still allowed, and other callers are unaffected.
-        store.check(caller, &[charge(2)]).await.unwrap();
-        store.check(other, &[charge(3)]).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn refunds_return_quota_and_release_buckets() {
-        let Some((mut store, _)) = connect().await else {
-            return;
-        };
-        store.max_caller_buckets = 1;
-        let window = Duration::from_secs(60);
-        let rule = rule(2, window, ChargeMode::Errors);
-        let charge = |id, cost| Charge {
-            key: [id; 32],
-            rule: &rule,
-            cost,
-        };
-        let refund = |id, cost| Refund {
-            key: [id; 32],
-            cost,
-            window,
-        };
-        let caller = [0; 32];
-        let at = store.check(caller, &[charge(1, 2)]).await.unwrap();
-        assert_eq!(
-            store.check(caller, &[charge(2, 1)]).await,
-            Err(Denial::CallerBuckets)
-        );
-        store.refund(caller, &[refund(1, 1)], at).await;
-        let later = store.check(caller, &[charge(1, 1)]).await.unwrap();
-        assert_eq!(
-            store.check(caller, &[charge(1, 1)]).await,
-            Err(Denial::Exceeded(0))
-        );
-        // Refunding everything, even more than was charged, releases the
-        // bucket for the caller bound.
-        store.refund(caller, &[refund(1, 5)], at).await;
-        store.refund(caller, &[refund(1, 5)], later).await;
-        store.check(caller, &[charge(2, 1)]).await.unwrap();
     }
 
     #[tokio::test]

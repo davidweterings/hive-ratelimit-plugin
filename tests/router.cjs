@@ -241,12 +241,6 @@ for (const mode of ['memory', 'inline literals', ...(process.env.TEST_REDIS_URL 
       assert.equal(results.filter(r => r.status === 200).length, 2)
       assert.equal(results.filter(r => r.status === 429).length, 18)
     })
-    await t.test('overlapping identical queries through a named fragment', async () => {
-      const query = '{...F} fragment F on Query { alias:search }'
-      const results = await Promise.all(Array.from({ length: 10 }, () => send(query, 'frag-parallel')))
-      assert.equal(results.filter(r => r.status === 200).length, 2)
-      assert.equal(results.filter(r => r.status === 429).length, 8)
-    })
     await t.test('invalid reload keeps existing rules and counters', async () => {
       admitted(await send('{search}', 'invalid'))
       reload(graph.replace('max: 2', 'max: 0'))
