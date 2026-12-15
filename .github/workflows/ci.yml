@@ -58,18 +58,39 @@ jobs:
       - name: Verify the crates.io archive with all features
         run: ./scripts/package-check
 
+  pins:
+    name: Verify action and container pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      redis: ${{ steps.images.outputs.redis }}
+      valkey: ${{ steps.images.outputs.valkey }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: go run github.com/suzuki-shunsuke/pinact/v5/cmd/pinact@v5.0.2 run --fix=false --no-api
+      - id: images
+        run: |
+          source scripts/test-images
+          for name in redis valkey; do
+            image=$(test_image "$name")
+            echo "$name=$image" >> "$GITHUB_OUTPUT"
+          done
+
   e2e:
+    needs: pins
     name: Release binary with Redis and Valkey
     runs-on: ubuntu-latest
     timeout-minutes: 50
     services:
       redis:
-        image: redis:8-alpine
+        image: ${{ needs.pins.outputs.redis }}
         ports:
           - 6379
         options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
       valkey:
-        image: valkey/valkey:8.0
+        image: ${{ needs.pins.outputs.valkey }}
         ports:
           - 6379
         options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
@@ -95,7 +116,7 @@ jobs:
       - name: Test TLS, cloud authentication, ACLs and cluster routing with Redis and Valkey
         run: |
           ./scripts/test-cluster
-          TEST_REDIS_IMAGE=valkey/valkey:8.0 ./scripts/test-cluster
+          TEST_REDIS_IMAGE=valkey ./scripts/test-cluster
         env:
           ROUTER_BINARY: target/release/hive-router-ratelimit
       - name: Archive the tested Linux binary

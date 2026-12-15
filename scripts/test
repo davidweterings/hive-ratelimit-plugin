@@ -34,9 +34,12 @@ prepare_demo() {
 # A developer can supply an isolated Redis endpoint instead of running Docker.
 start_redis() {
   if [[ -n "${TEST_REDIS_URL:-}" ]]; then return; fi
+  local image
+  source scripts/test-images
+  image=$(test_image "${TEST_REDIS_IMAGE:-}")
   local port
   container_id=$(docker run --rm --detach --publish 127.0.0.1::6379 \
-    "${TEST_REDIS_IMAGE:-redis:8-alpine}" redis-server --save '' --appendonly no)
+    "$image" redis-server --save '' --appendonly no)
   trap 'docker stop "$container_id" >/dev/null' EXIT
   port=$(docker port "$container_id" 6379/tcp)
   export TEST_REDIS_URL="redis://$port"

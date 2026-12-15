@@ -1,0 +1,16 @@
+# Sourced by the local test runners and the CI service configuration.
+redis_image=redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+valkey_image=valkey/valkey:8.0@sha256:c09bb4e75c4e5eef48b288b897055a0f93d8e3b693d1c85eb337f84243f612b2
+
+test_image() {
+  local image=${1:-redis}
+  case "$image" in
+    redis) image=$redis_image ;;
+    valkey) image=$valkey_image ;;
+  esac
+  if [[ ! $image =~ ^[[:alnum:]][^[:space:]]*@sha256:[0-9a-f]{64}$ ]]; then
+    echo 'Use redis, valkey or an image pinned with @sha256:<digest>' >&2
+    return 1
+  fi
+  printf '%s\n' "$image"
+}
