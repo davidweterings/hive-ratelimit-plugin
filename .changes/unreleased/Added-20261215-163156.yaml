@@ -1,0 +1,3 @@
+kind: Added
+body: 'The README explains rate limiting with diagrams: how a request is checked, how selections map to buckets, sliding window slots, all-or-nothing charging, refunds for `charge: errors` and the Redis key layout.'
+time: 2026-12-15T16:31:56.811173+01:00
