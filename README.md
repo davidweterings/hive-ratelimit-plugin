@@ -130,6 +130,25 @@ login(user: String!, password: String!): Session
 
 The charge is reserved before execution, so parallel attempts cannot outrun the limit. After execution it is refunded unless the response has a GraphQL error at, above or below that selection's path, or an error without a path. A request that never reaches execution, for example because planning or authorization fails, keeps its charge. A resolver that reports failure in its data, such as `{ ok: false }`, counts as a success: return a GraphQL error instead. Subscriptions always keep their charge.
 
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as Router
+    participant S as Counters
+    participant G as Subgraph
+    C->>R: login(user: "ada", password: "…")
+    R->>S: Charge 1 unit to Mutation.login, user = ada
+    S-->>R: Admitted, charged at time T
+    R->>G: Execute
+    G-->>R: Response
+    alt Error at, above or below the login path
+        Note over R,S: The charge stays
+    else No error near the login path
+        R->>S: Give back 1 unit from the slot of time T
+    end
+    R-->>C: Response
+```
+
 ### 2. Enable the plugin
 
 Add this section to your Router YAML and run the custom binary with your usual supergraph source.
@@ -208,6 +227,16 @@ plugins:
 | `proxy` | The service routes requests behind one endpoint and enforces slot restrictions | Uses the same tagged keys as cluster mode without requesting topology. |
 
 **No separate Lua installation is needed.** The Router sends an [embedded script](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/src/window.lua) to Redis or Valkey. It uses server time to expire old charges, checks every bucket and charges the whole operation only if it fits. In cluster and proxy modes the keys use a [hash tag](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags) derived from the caller and prefix. This keeps one caller's fields and arguments in one slot for atomic checks while distributing callers across shards. A shared anonymous identity can concentrate traffic on one shard.
+
+Each caller has one index key, and each bucket has two keys:
+
+| Key | Type | Contents |
+| --- | --- | --- |
+| `<prefix>:{<caller tag>}:caller` | Sorted set | The caller's live buckets, scored by expiry. Enforces `max_caller_buckets`. |
+| `<prefix>:{<caller tag>}:<bucket>:events` | Sorted set | The bucket's slot start times, scored by slot expiry. |
+| `<prefix>:{<caller tag>}:<bucket>:counts` | Hash | Units charged per slot, plus a running `total`. |
+
+Every key has a TTL that matches its last slot's expiry, so Redis removes idle buckets.
 
 Use the same unique `prefix` per graph and environment across all replicas, without braces. Every mode uses the same keys. `max_buckets` applies only to memory, including the `local` fallback below.
 
@@ -289,6 +318,105 @@ auth:
 Enable IAM authentication and in-transit encryption. Grant the workload `roles/redis.dbConnectionUser` for [Memorystore for Redis Cluster](https://docs.cloud.google.com/memorystore/docs/cluster/manage-iam-auth) or `roles/memorystore.dbConnectionUser` for [Memorystore for Valkey](https://docs.cloud.google.com/memorystore/docs/valkey/manage-iam-auth). Configure `ca_cert_path` for the instance CA where needed.
 
 The Router uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) with the `cloud-platform` scope. Prefer an attached service account. The Redis username defaults to `default`. Optionally set `auth.username` to the principal's email. The Google SDK refreshes tokens for new connections, including discovered shards and reconnects. Existing connections stay authenticated after token expiry.
+
+## How limits work
+
+### A request's path
+
+The plugin decides before any subgraph runs. A rejected operation spends no quota, and no part of it executes.
+
+```mermaid
+flowchart TD
+    REQ([Request]) --> DD{"Router deduplication on, and a limited<br>field name or a global rule applies?"}
+    DD -- yes --> PART["Give the request its own<br>deduplication partition"]
+    DD -- no --> BY
+    PART --> BY{"Caller matches bypass?"}
+    BY -- yes --> EXEC
+    BY -- no --> ID["Identify the caller: trusted header,<br>then verified JWT, then client IP"]
+    ID --> PLAN["Plan: map each limited selection<br>to a bucket and a cost"]
+    PLAN -- "no limited selections" --> EXEC
+    PLAN -- "over max_operation_buckets" --> E400[["400 RATE_LIMIT_TOO_MANY_BUCKETS"]]
+    PLAN --> CHECK{"Check and charge<br>every bucket at once"}
+    CHECK -- "a bucket is full, or the caller<br>holds max_caller_buckets" --> E429[["429 RATE_LIMITED"]]
+    CHECK -- "storage unavailable or full" --> E503[["503 RATE_LIMIT_UNAVAILABLE"]]
+    CHECK -- "everything fits" --> EXEC([Execute])
+    EXEC --> REF{"Any charge: errors rules?"}
+    REF -- yes --> GIVE["Refund the selections<br>that had no errors"]
+```
+
+### From selections to buckets
+
+A bucket is one counter. Its key combines the caller, the rule's field and window, and the values of its `identityArgs`. Selections that share a key add their costs to one charge. Another caller sending the same operation uses different buckets.
+
+With the rules from the example at the top, and a `global` rule from [Router YAML](#rules-in-router-yaml), this operation charges four buckets:
+
+```graphql
+{
+  a: product(id: 1) { id }
+  b: product(id: 1) { id }
+  c: product(id: 2) { id }
+  search(query: "shoes")
+}
+```
+
+```mermaid
+flowchart LR
+    subgraph Selections
+        A["a: product(id: 1)"]
+        B["b: product(id: 1)"]
+        C["c: product(id: 2)"]
+        S["search"]
+        OP["the operation"]
+    end
+    subgraph buckets ["Buckets of caller ada"]
+        P1["Query.product, id = 1<br>cost 2 of 10 per minute"]
+        P2["Query.product, id = 2<br>cost 1 of 10 per minute"]
+        SR["Query.search<br>cost 1 of 30 per minute"]
+        GL["global<br>cost 1 of 1000 per minute"]
+    end
+    A --> P1
+    B --> P1
+    C --> P2
+    S --> SR
+    OP --> GL
+```
+
+`arrayLengthField` sets the cost of a selection to the length of its list. The `global` rule charges every operation once, whether or not it selects a limited field.
+
+### Sliding windows in slots
+
+A bucket doesn't store every request. It adds charges up in slots of 1/64 of the window and keeps a running total. A slot counts until it ends plus one window. Then it drops out of the total and its quota comes back.
+
+```text
+Query.search with max 2 and window 60s: slots are 60,000 / 64 = 937 ms long
+
+0s     0.937s                                                  60.937s   61s
+├──────┤ slot 0: charges at 0.2s and 0.5s, total 2
+├──────┴──────────────── slot 0 counts ────────────────────────┤
+                          ▲                                              ▲
+                          30s: 2 + 1 > 2, denied with 429                61s: slot 0 has expired,
+                                                                         total 0, admitted
+```
+
+Expired slots are removed whenever their bucket is checked. Buckets with no live slots are removed entirely, so idle callers use no storage.
+
+### Checking and charging
+
+Each check is atomic. In Redis it is one Lua script, and in memory it holds the lock of the caller's shard. Concurrent requests from the same caller can't both take the last unit. With Redis this holds across Router replicas too.
+
+```mermaid
+flowchart TD
+    START(["Charges for one operation"]) --> NEXT["Next bucket: drop expired slots,<br>read the total"]
+    NEXT --> FIT{"total + cost > max?"}
+    FIT -- yes --> DENY[["Deny and charge nothing"]]
+    FIT -- "no, more buckets" --> NEXT
+    FIT -- "no, last bucket" --> CAP{"caller's live buckets<br>+ new buckets > max_caller_buckets?"}
+    CAP -- yes --> DENY
+    CAP -- no --> ADD["Add each cost to the current slot<br>of its bucket"]
+    ADD --> ADMIT(["Admit"])
+```
+
+In memory, new buckets also need room under `max_buckets`. Without it, the request gets HTTP 503.
 
 ## What counts as a call?
 
