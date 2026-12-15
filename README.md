@@ -26,6 +26,8 @@ Here, a caller gets 30 searches per minute, 10 product lookups per minute **per 
 
 This independent community plugin supports the five [Hive Gateway directive arguments](https://the-guild.dev/graphql/hive/docs/gateway/other-features/security/rate-limiting). It targets **Hive Router 0.4.0**. Router [compiles Rust plugins into its binary](https://the-guild.dev/graphql/hive/docs/router/customizations/plugin-system/usage), so you need the included binary or your own custom build. The stock Router image cannot load the plugin from YAML alone.
 
+**Before 1.0, even patch releases may break compatibility.** Review the [changelog](https://github.com/davidweterings/hive-ratelimit-plugin/blob/main/CHANGELOG.md) before upgrading. Pin an exact version if you need to review each update.
+
 ## Try it locally
 
 Install the binary with Rust 1.98 or later, a C/C++ toolchain and CMake. Development and CI use [Hive Router 0.4.0's Rust 1.99.1 toolchain](https://github.com/graphql-hive/router/blob/55f53b5ee489b6fa944260326f67c3bcaea5d96e/rust-toolchain.toml). This command builds with Redis support and uses the GraphiQL explorer so installation requires no npm.
@@ -326,7 +328,7 @@ Prometheus names replace dots with underscores and add the unit, such as `hive_r
 ```toml
 [dependencies]
 hive-router = "=0.4.0"
-hive-ratelimit-plugin = { version = "0.2.0", features = ["redis"] }
+hive-ratelimit-plugin = { version = "=0.2.0", features = ["redis"] }
 ```
 
 ```rust

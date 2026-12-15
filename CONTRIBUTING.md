@@ -35,13 +35,20 @@ CI runs the same checks on pushes to main and pull requests. It tests the releas
 
 Hive Router uses npm at build time for its default Hive Laboratory explorer. The `graphiql` feature forwards Router's GraphiQL option so environments such as docs.rs can build with Rust tooling alone. The docs check runs with npm deliberately unavailable. Keep it ahead of the other all-feature builds so a clean runner exercises dependency build scripts.
 
+## Changelog entries
+
+Install [Changie](https://github.com/miniscruff/changie) with `go install github.com/miniscruff/changie@v1.27.0` or `brew install changie`. Run `changie new` and commit the resulting YAML file in `.changes/unreleased/`. Describe what users will notice. Maintainers can label maintenance PRs `skip-changelog` to waive the entry. CI still checks the generated changelog and crate version.
+
+Before 1.0, any release may break compatibility, including a patch. Choose **Breaking Changes** and include the upgrade steps in the entry. For example, explain how to rename a setting or whether quotas reset. This category never requires a major version bump during 0.x.
+
 ## Release process for maintainers
 
 The crate and binary share the version in `Cargo.toml`. Keep `hive-router` pinned and update the README compatibility statement when changing it. Changes to the caller key, cost, failure behavior or default storage can affect existing quotas. Include these changes in the release notes.
 
-1. Update the version, refresh `Cargo.lock`, run `./scripts/test full` and review `cargo package --list --locked`. Merge the release commit into main.
-2. Run [Release](https://github.com/davidweterings/hive-ratelimit-plugin/actions/workflows/release.yml) from GitHub Actions on main with the exact crate version, without a leading `v`. The workflow checks the version and runs CI at the selected commit.
-3. Verify the crate, generated API docs and GitHub release. If publication succeeded but uploading the GitHub release failed, use the tested artifacts from that workflow run to finish the GitHub release at the same commit. A published crate version cannot be overwritten.
+1. Choose the exact release version and update `Cargo.toml`, `Cargo.lock` and the README example. Run `changie batch v0.2.1 --allow-no-changes=false` with the chosen version. Review the resulting `.changes/v0.2.1.md` and run `changie merge`. Commit the version file, fragment deletions and generated `CHANGELOG.md` together.
+2. Run `RELEASE_VERSION=0.2.1 ./scripts/check-changelog` with the chosen version, run `./scripts/test full` and review `cargo package --list --locked`. Merge the release commit into main.
+3. Run [Release](https://github.com/davidweterings/hive-ratelimit-plugin/actions/workflows/release.yml) from GitHub Actions on main with the exact crate version, without a leading `v`. The workflow checks the version, rejects unbatched entries, runs CI and uses the version file as the GitHub release notes.
+4. Verify the crate, generated API docs and GitHub release. If publication succeeded but uploading the GitHub release failed, use the tested artifacts from that workflow run to finish the GitHub release at the same commit. A published crate version cannot be overwritten.
 
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) is configured for `davidweterings/hive-ratelimit-plugin`, workflow `release.yml` and GitHub environment `crates-io`. The environment allows deployments from `main` only. Only the publish job can request an OIDC identity token, which it exchanges for a short-lived crates.io credential. No long-lived registry token belongs in GitHub. Update the crate's publisher settings before renaming the repository, workflow or environment.
 

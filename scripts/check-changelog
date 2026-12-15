@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+notes=".changes/v$version.md"
+latest=$(changie latest)
+if [[ "$latest" != "v$version" || ! -s "$notes" ]] ||
+   [[ $(head -n 1 "$notes") != "## v$version - "* ]] ||
+   ! grep -q '^- .*[[:alnum:]]' "$notes"; then
+  echo "Expected release notes for Cargo.toml version $version in $notes" >&2
+  exit 1
+fi
+changie merge --dry-run | diff -u CHANGELOG.md -
+
+shopt -s nullglob
+fragments=(.changes/unreleased/*.yaml)
+if [[ -n "${RELEASE_VERSION:-}" ]]; then
+  if [[ "$RELEASE_VERSION" != "$version" || ${#fragments[@]} != 0 ]]; then
+    echo "Expected release $version with all changes batched" >&2
+    exit 1
+  fi
+elif (( ${#fragments[@]} )); then
+  changie batch patch --dry-run --allow-no-changes=false >/dev/null
+fi
+
+if [[ -n "${PR_BASE:-}" && "${SKIP_CHANGELOG:-false}" != true ]]; then
+  added=$(git diff --name-only --diff-filter=A "$PR_BASE" HEAD -- '.changes/unreleased/*.yaml' "$notes")
+  if [[ -z "$added" ]]; then
+    echo "Run changie new or apply skip-changelog for maintenance work." >&2
+    exit 1
+  fi
+fi
