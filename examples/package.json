@@ -7,7 +7,7 @@
     "test": "node --test ../tests/router.cjs"
   },
   "dependencies": {
-    "@theguild/federation-composition": "0.29.0",
+    "@theguild/federation-composition": "0.30.0",
     "graphql": "16.15.0"
   }
 }
