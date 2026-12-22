@@ -2906,9 +2906,9 @@ dependencies = [
 
 [[package]]
 name = "hive-router"
-version = "0.4.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dabedac8940faedc106de3ea551a4684910b091644558cdc500873f93b837826"
+checksum = "c04ad9904ae6c186bbad1bce07b2fa00269298c1bbde3d9aadc841384ed4e2b8"
 dependencies = [
  "ahash",
  "anyhow",
